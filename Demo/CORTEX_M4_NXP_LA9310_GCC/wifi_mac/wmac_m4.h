@@ -71,6 +71,9 @@ enum {  /* RXC words (host writes all, then RXC_GEN last) */
 #define WMAC_RXF_FLUSH      8u          /* M3: a non-posted read after each PSDU eDMA (ordering experiment) */
 #define WMAC_RXF_REC        16u         /* forward the record itself to the host's record log */
 #define WMAC_RXF_PSDU_ALL   32u         /* M3: copy every PSDU, also those with a bad VSPA FCS verdict */
+#define WMAC_RXF_MSI_VEC    64u         /* MSI: raise the dedicated PCIe MSI vector RXC_EVT_BIT (6 = MSI_IRQ_UNUSED_2)
+                                         * directly instead of the IRQ-mux event: la9310shiva's mux handler runs
+                                         * nested virqs from a forced IRQ thread, which hangs the PREEMPT_RT host */
 
 enum {  /* RXS words */
     RXS_MAGIC = 0, RXS_VERSION, RXS_GEN_ACK, RXS_STATUS, RXS_ON, RXS_K, RXS_D, RXS_VHEAD, RXS_FORWARDED, RXS_LOST,

@@ -88,7 +88,7 @@ void vWmacRxIdle( uint32_t now )
         return;
     }
     if( !iPoisoned( s ) ||
-        ( ulMsiOwed && !( pLa9310Info->pHif->irq_evt_regs.irq_evt_status & ( 1u << C.evt_bit ) ) ) )
+        ( ulMsiOwed && !( C.flags & WMAC_RXF_MSI_VEC ) && !( pLa9310Info->pHif->irq_evt_regs.irq_evt_status & ( 1u << C.evt_bit ) ) ) )
     {
         RXS[ RXS_IDLE_WAKES ]++;
         ulBackoffUntil = now + ulBackoffCyc;    /* at most one wake-up per backoff period from here */
@@ -233,6 +233,14 @@ static void vMsi( void )
     if( !( C.flags & WMAC_RXF_MSI ) || ulSigD == ulD )
     {
         ulMsiOwed = 0;
+        return;
+    }
+    if( C.flags & WMAC_RXF_MSI_VEC )
+    {
+        vRaiseMsi( pLa9310Info, ( enum la9310_msi_id ) C.evt_bit );   /* edge, no host ack: one per batch */
+        RXS[ RXS_MSI ]++;
+        ulMsiOwed = 0;
+        ulSigD = ulD;
         return;
     }
     if( !( e->irq_evt_en & bit ) )
@@ -406,7 +414,7 @@ static void vTakeConfig( void )
     {
         st = 2;
     }
-    if( C.evt_bit != WMAC_IRQ_EVT_BIT )
+    if( ( C.flags & WMAC_RXF_MSI_VEC ) ? ( C.evt_bit < 6 || C.evt_bit > 7 ) : ( C.evt_bit != WMAC_IRQ_EVT_BIT ) )
     {
         st = 3;
     }
