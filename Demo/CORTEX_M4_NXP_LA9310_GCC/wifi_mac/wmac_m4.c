@@ -516,6 +516,36 @@ static uint32_t ulCmdShare( void )
     return 0;
 }
 
+/* WM_MSIV: RES 0 raised, 1 refused (vector not 6 / 7) */
+static uint32_t ulCmdMsiVec( void )
+{
+    uint32_t n = CMD[ 1 ], v = CMD[ 2 ], gap = CMD[ 3 ], i;
+
+    if( v < 6 || v > 7 || n > 100000 )
+    {
+        RES[ 1 ] = 1;
+        return 1;
+    }
+    for( i = 0; i < n; i++ )
+    {
+        uint32_t g0 = cyc();
+
+        vRaiseMsi( pLa9310Info, ( enum la9310_msi_id ) v );
+        RES[ 0 ]++;
+        if( gap >= 245760u )
+        {
+            vTaskDelay( gap / 245760u );
+        }
+        else
+        {
+            while( ( cyc() - g0 ) < gap )
+            {
+            }
+        }
+    }
+    return 0;
+}
+
 static uint32_t ulCmdFill( void )
 {
     volatile uint32_t * p = ( volatile uint32_t * ) CMD[ 1 ];
@@ -685,6 +715,7 @@ static void vWmacTask( void * pv )
                 case WM_SUM: st = ulCmdSum(); break;
                 case WM_SHADOW: st = ulCmdShadow(); break;
                 case WM_SHARE: st = ulCmdShare(); break;
+                case WM_MSIV: st = ulCmdMsiVec(); break;
                 case WM_RESET:
                     CB[ CB_IDLE_ACC ] = 0; CB[ CB_BUSY_GAPS ] = 0; CB[ CB_MAX_GAP ] = 0; CB[ CB_IDLE_CALLS ] = 0;
                     if( CMD[ 1 ] )

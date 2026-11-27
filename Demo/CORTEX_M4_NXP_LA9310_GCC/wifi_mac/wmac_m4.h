@@ -42,7 +42,9 @@ enum {
     WM_FILL = 6,    /* a1 TCMU address, a2 words, a3 seed: pattern fill (local) */
     WM_SUM = 7,     /* a1 address, a2 words: sum + xor (any address the M4 may read; never VSPA DMEM) */
     WM_RESET = 8,   /* clear idle / gap statistics */
-    WM_SHARE = 10,  /* a1 ticks: spin-loop iterations per tick at priority 1, at the top priority, with IRQs off */
+    WM_SHARE = 10,
+    WM_MSIV = 11,   /* a1 n, a2 vector (6 / 7 only), a3 gap cycles: raise the dedicated PCIe MSI vector n times (off-air
+                       test of the host handler path; no ack exists for a plain MSI) */  /* a1 ticks: spin-loop iterations per tick at priority 1, at the top priority, with IRQs off */
     WM_SHADOW = 9,  /* S2: a1 record log in TCMU, a2 rec_mask, a3 EP record ring, a4 EP descriptor ring (head word at +0,
                        descriptors at +0x40), a5 ticks, a6 flags (bit 0 forward records, bit 1 descriptors) */
 };
