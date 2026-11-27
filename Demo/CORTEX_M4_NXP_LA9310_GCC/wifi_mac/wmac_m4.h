@@ -65,6 +65,8 @@ enum {
                            = no kick): the host may emulate the VSPA side in TCMU */
     WM_SBLAT = 22,      /* a1 TCMU address of a status-block word that the VSPA rewrites (nw), a2 ticks: the idle hook
                            logs (cycle, word) at each change into the probe buffer (notice latency) */
+    WM_LD_RESTART = 24, /* one start / restart of the station: park, abort, load (image + start parameters), wake, check
+                           (la9310-wifi docs/PH2B.md: the one-shot lifecycle's only way to start, stop and restart) */
 };
 
 /* ---- loader (wmac_ld.c, docs/M4_LOADER.md) ---- */
@@ -91,6 +93,7 @@ enum {  /* LDD words (the post-link tool tools/m4ld/m4ld_post.py writes them; ho
     LD_WAKE_MSB, LD_NW_MIN, LD_SETTLE_CYC, LD_IMG_ID,
     LD_IMG_N = 53,      /* the station's DMEM image (la9310-wifi docs/LDIMG.md): number of {DMEM byte address, value} pairs ... */
     LD_IMG_EP,          /* ... and their EP address (host DDR, next to the blob); written after the .bss clear */
+    LD_SUP_TRY,         /* supervisor: restarts tried per stall before it gives up (0: 3; la9310-wifi docs/PH2B.md) */
     LD_WORDS = 64
 };
 #define WMAC_LD_IMG_MAX     64u         /* image store pairs at most (a -DWSTA_LDIMG=1 station has 5: its RX input words) */
@@ -100,6 +103,10 @@ enum {  /* LDD words (the post-link tool tools/m4ld/m4ld_post.py writes them; ho
 #define LD_F_NOLOAD         4u          /* WM_LD_CYCLE: no DMA reload (park + wake only: the vendor's restart) */
 #define LD_F_NOABORT        8u          /* WM_LD_CYCLE: no M4 DMA abort */
 #define LD_F_STOPWEDGE      16u         /* WM_LD_CYCLE: stop at the first wedge */
+#define LD_F_1SHOT          0x100u      /* a one-shot station (la9310-wifi docs/PH2B.md, tag 0x57530022): RUN / TX are start
+                                         * parameters (LD_PAR ctrl must have RUN), every mailbox word parks it (no ping,
+                                         * no kick: WM_MBOX / WM_TXT refused), its park leaves the DMA channels running:
+                                         * the abort is mandatory before the load; restart = park + abort + load + wake */
 
 enum {  /* LDS words (M4 -> host) */
     LS_MAGIC = 0, LS_VERSION, LS_PARKED, LS_LAST_OP, LS_LAST_ERR, LS_PARKS, LS_WAKES, LS_LOADS, LS_CYCLES, LS_OK,
@@ -108,7 +115,9 @@ enum {  /* LDS words (M4 -> host) */
     LS_NW1, LS_SB_READS,
     LS_ST_PARK = 32, LS_ST_WAKE = 37, LS_ST_NW = 42, LS_ST_LOAD = 47,   /* stats: n, min, max, sum lo, sum hi */
     LS_IPPU0 = 52, LS_XFRERR0, LS_STATUS0, LS_VERIFY, LS_RESTARTS, LS_SUP_STALLS, LS_SUP_POLLS, LS_TAG_SEEN,
-    LS_ABORT_CYC, LS_PARAMS, LS_IMG, LS_WORDS = 64
+    LS_ABORT_CYC, LS_PARAMS, LS_IMG,
+    LS_RST,             /* the last WM_LD_RESTART / supervisor restart: LR_* bits | tries << 8 | supervisor give-ups << 16 */
+    LS_WORDS = 64
 };
 /* cycle log entry, 8 words: 0 cycle | result bits << 16 (LR_*), 1 park cycles, 2 wake cycles (to the boot reply),
  * 3 cycles from the wake word to the first nw change, 4 dma_go_stat at the park, 5 dma_fifo_stat at the park,
@@ -125,6 +134,7 @@ enum {  /* LDS words (M4 -> host) */
 
 extern volatile uint32_t ulWmacMb1Cyc, ulWmacMb1Seen, ulWmacMb1Msb, ulWmacMb1Lsb;
 uint32_t ulWmacLdCmd( uint32_t op );    /* WM_LD_* (from the command task) */
+uint32_t ulWmacLdOneShot( void );       /* 1: the staged station is a one-shot image (LD_F_1SHOT): no mailbox words but the loader's */
 uint32_t ulWmacTxCmd( uint32_t op );    /* WM_TXT / WM_TXSELF / WM_SBLAT (from the command task) */
 void vWmacTxInit( void );
 void vWmacTxMbox1Isr( uint32_t msb, uint32_t lsb, uint32_t now );

@@ -22,6 +22,14 @@
  *   check   the status block in host DDR (window + 0x80, the VSPA's mirror: read by the M4 over PCIe, never VSPA DMEM
  *           while it runs) must show a moving rx index (nw) within LD_CHK_CYC.
  *
+ * One-shot station (LD_F_1SHOT, la9310-wifi docs/PH2B.md, VSPA_2KB_PLAN.md A1 / N / M / S, image tag 0x57530022): the
+ * start parameters (LD_PAR: ctrl = RUN | IQSWAP | RX | TX, rx_index, tx_lead, seed, ddr_base, tx_dc) are the ONLY way the
+ * station learns what to run -- it arms TX and then the RX stream once, at its start; it has no run-time on / off. Every
+ * mailbox word after its boot answer parks it (no ping, no kick: WM_MBOX and WM_TXT are refused); its park switches only
+ * the AXIQ FIFOs off, so the abort is mandatory before the load (ulLoad refuses otherwise). A stop, a new start
+ * parameter and a stall recovery are all one restart: park + abort + load + wake + check (WM_LD_RESTART, ~0.4 ms on
+ * silicon, docs/M4_LOADER.md 3). The vendor load path leaves such an image holding (RUN clear): the first restart starts it.
+ *
  * Hazard rule (docs/SILICON_PRIMS_BG.md 2): the M4 touches VSPA DMEM only between its own park answer and its own wake
  * word (ulParked). Every other access in this file is a VSPA IP register (CCSR) or host memory.
  */
@@ -51,6 +59,12 @@
 extern struct avi_hndlr * pAviHndlr;
 
 static volatile uint32_t ulParked;  /* 1 from our park answer to our wake word: the only time DMEM is ours */
+static volatile uint32_t ulAborted; /* 1 once the DMA channels were aborted since our park answer */
+
+uint32_t ulWmacLdOneShot( void )
+{
+    return ( LDD[ LD_MAGIC ] == WMAC_LDD_MAGIC && ( LDD[ LD_FLAGS ] & LD_F_1SHOT ) ) ? 1u : 0u;
+}
 
 static void vSt( uint32_t base, uint32_t v )   /* LDS[base]: n, min, max, sum lo, sum hi */
 {
@@ -127,6 +141,7 @@ static uint32_t ulPark( void )
         }
     }
     ulParked = 1;
+    ulAborted = 0;
     LDS[ LS_PARKED ] = 1;
     LDS[ LS_PARKS ]++;
     vSt( LS_ST_PARK, lat );
@@ -164,6 +179,7 @@ static uint32_t ulAbort( void )
         LDS[ LS_W_ABORT ]++;
         return 1;
     }
+    ulAborted = 1;
     return 0;
 }
 
@@ -205,6 +221,30 @@ static uint32_t ulLoad( uint32_t flags )
     if( LDD[ LD_MAGIC ] != WMAC_LDD_MAGIC || LDD[ LD_VERSION ] != WMAC_LD_VERSION || n > WMAC_LD_SECS )
     {
         return 0x20;
+    }
+    if( flags & LD_F_1SHOT )
+    {
+        uint32_t run = 0;
+
+        if( !ulAborted )
+        {
+            return 0x11;    /* the one-shot park leaves the channels running: abort first */
+        }
+        if( ( flags & LD_F_NOLOAD ) || !( flags & LD_F_BSS ) )
+        {
+            return 0x50;    /* its start state is the image: always the full load with the .bss clear */
+        }
+        for( i = 0; i < LDD[ LD_NPAR ] && i < 8; i++ )
+        {
+            if( LDD[ LD_PAR + 2 * i ] == 13u && ( LDD[ LD_PAR + 2 * i + 1 ] & 1u ) )
+            {
+                run = 1;    /* control-block word 13 (ctrl) with RUN */
+            }
+        }
+        if( !run )
+        {
+            return 0x51;    /* without RUN the image holds: not a start */
+        }
     }
     if( !( flags & LD_F_NOLOAD ) )
     {
@@ -356,6 +396,10 @@ static uint32_t ulRestart( uint32_t flags, uint32_t * e )
     e[ 0 ] = LDS[ LS_PARK_CYC ];
     e[ 3 ] = LDS[ LS_GO0 ];
     e[ 4 ] = LDS[ LS_FIFO0 ];
+    if( flags & LD_F_1SHOT )
+    {
+        flags &= ~( LD_F_NOABORT | LD_F_NOLOAD );   /* restart = park + abort + load + wake */
+    }
     if( !( flags & LD_F_NOABORT ) )
     {
         if( ulAbort() == 0 )
@@ -391,6 +435,28 @@ static uint32_t ulRestart( uint32_t flags, uint32_t * e )
             r |= LR_START;
         }
     }
+    return r;
+}
+
+/* a restart with retries (a one-shot start can wedge: docs/M4_LOADER.md 3): up to LD_SUP_TRY tries (default 3) while
+ * the core parks; LS_RST = the last result | tries << 8 (the supervisor's give-ups in bits 16.. are kept) */
+static uint32_t ulRestartTry( uint32_t flags, uint32_t * e )
+{
+    uint32_t n = LDD[ LD_SUP_TRY ] ? LDD[ LD_SUP_TRY ] : 3u, k, r = 0;
+
+    for( k = 1; k <= n; k++ )
+    {
+        r = ulRestart( flags, e );
+        if( ( r & LR_START ) || !( r & LR_PARK ) )
+        {
+            break;      /* started, or a core that does not park (nothing more to try from here) */
+        }
+    }
+    if( k > n )
+    {
+        k = n;
+    }
+    LDS[ LS_RST ] = ( LDS[ LS_RST ] & 0xFFFF0000u ) | r | ( k << 8 );
     return r;
 }
 
@@ -464,8 +530,9 @@ static uint32_t ulSup( void )
             continue;
         }
         LDS[ LS_SUP_STALLS ]++;
-        if( ( ulRestart( LDD[ LD_FLAGS ], e ) & LR_START ) == 0 )
+        if( ( ulRestartTry( LDD[ LD_FLAGS ], e ) & LR_START ) == 0 )
         {
+            LDS[ LS_RST ] += 1u << 16;     /* given up: the station stays parked (or stalled) */
             return 1;
         }
         LDS[ LS_RESTARTS ]++;
@@ -525,6 +592,14 @@ uint32_t ulWmacLdCmd( uint32_t op )
         case WM_LD_CYCLE: r = ulCycle(); break;
         case WM_LD_SUP: r = ulSup(); break;
         case WM_LD_PEEK: r = ulPeek(); break;
+        case WM_LD_RESTART:
+        {
+            uint32_t e[ 7 ], x;
+
+            x = ulRestartTry( CMD[ 1 ] | LDD[ LD_FLAGS ], e );
+            r = ( x & LR_START ) ? 0 : ( 0x80 | x );
+            break;
+        }
         default: break;
     }
     LDS[ LS_LAST_ERR ] = r;

@@ -725,7 +725,7 @@ static void vWmacTask( void * pv )
             switch( c & 0xFF )
             {
                 case WM_CLOCK: st = ulCmdClock(); break;
-                case WM_MBOX: st = ulCmdMbox(); break;
+                case WM_MBOX: st = ulWmacLdOneShot() ? 0xE1 : ulCmdMbox(); break;   /* (a one-shot station: any word parks it) */
                 case WM_HOSTWR: st = ulCmdHostWr(); break;
                 case WM_EDMA: st = ulCmdEdma(); break;
                 case WM_MSI: st = ulCmdMsi(); break;
@@ -735,10 +735,13 @@ static void vWmacTask( void * pv )
                 case WM_SHARE: st = ulCmdShare(); break;
                 case WM_MSIV: st = ulCmdMsiVec(); break;
                 case WM_LD_PARK: case WM_LD_ABORT: case WM_LD_LOAD: case WM_LD_WAKE: case WM_LD_CHECK:
-                case WM_LD_CYCLE: case WM_LD_SUP: case WM_LD_PEEK:
+                case WM_LD_CYCLE: case WM_LD_SUP: case WM_LD_PEEK: case WM_LD_RESTART:
                     st = ulWmacLdCmd( c & 0xFF );
                     break;
-                case WM_TXT: case WM_TXSELF: case WM_SBLAT: case WM_TXSTEP:
+                case WM_TXT:
+                    st = ulWmacLdOneShot() ? 0xE1 : ulWmacTxCmd( c & 0xFF );    /* (kick / ping words park a one-shot station) */
+                    break;
+                case WM_TXSELF: case WM_SBLAT: case WM_TXSTEP:
                     st = ulWmacTxCmd( c & 0xFF );
                     break;
                 case WM_RESET:
