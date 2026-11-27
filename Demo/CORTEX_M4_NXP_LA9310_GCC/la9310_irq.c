@@ -321,7 +321,13 @@ int iLa9310IRQInit( struct la9310_info * pLa9310Info )
     memset( pEvtInfo->phdlr_tbl, 0, isize );
 
     /* Initialize HIF with number of Evts */
+#ifdef LA9310_WIFI_MAC
+    /* la9310-wifi: one more event, bit 6 = the M4 RX MAC path's descriptor MSI (wifi_mac/wmac_rx.c); the host
+     * la9310shiva sizes its IRQ-mux virq range from this word, so la9310_wifi can request irq_base + 6 */
+    LA9310_EVT_SET_EVT_CFG( pIrqEvtRegs, 1, 7 );
+#else
     LA9310_EVT_SET_EVT_CFG( pIrqEvtRegs, 1, IRQ_EVT_LAST_BIT );
+#endif
     log_info( "%s:Initialized IRQ EVT mux, irq_evt_cfg %#x\n\r", __func__,
               pIrqEvtRegs->irq_evt_cfg );
 

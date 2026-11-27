@@ -64,6 +64,11 @@ static inline uint32_t cyc( void )
     return t1 * ( rvr + 1 ) + ( rvr - c );
 }
 
+uint32_t ulWmacCyc( void )
+{
+    return cyc();
+}
+
 extern void * volatile pxCurrentTCB;
 /* tick hook (SysTick ISR, lowest priority: it only ever interrupts task context): count which task was running */
 void vApplicationTickHook( void )
@@ -111,6 +116,7 @@ void vApplicationIdleHook( void )
     }
     CB[ CB_IDLE_LAST ] = now;
     CB[ CB_IDLE_CALLS ]++;
+    vWmacRxIdle( now );
 }
 
 /* ---- mailbox 1 hooks, called from AviHndleMboxInterrupt (ISR context) ---- */
@@ -729,6 +735,7 @@ void vWmacInit( void )
         CB[ CB_CMD_STATUS ] = 0xDEAD;
         return;
     }
+    vWmacRxInit();
     dmb();
     CB[ CB_MAGIC ] = WMAC_MAGIC;
 }

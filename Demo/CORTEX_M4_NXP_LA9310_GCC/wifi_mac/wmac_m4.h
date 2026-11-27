@@ -47,7 +47,55 @@ enum {
                        descriptors at +0x40), a5 ticks, a6 flags (bit 0 forward records, bit 1 descriptors) */
 };
 
+/* ---- RX MAC path (wmac_rx.c, la9310-wifi docs/M4_RX_PATH.md) ---- */
+#define WMAC_RXC_OFF        0x300u      /* host -> M4 RX configuration, 32 words (0x20001300) */
+#define WMAC_RXS_OFF        0x380u      /* M4 -> host RX status / counters, 32 words (0x20001380) */
+#define WMAC_REC_TCMU       0x20001400u /* the VSPA's record log in TCMU (up to 32 x 64 B) */
+#define WMAC_PSDU_TCMU      0x20002000u /* M3: the VSPA's PSDU log in TCMU (16 x 2 KB with rec_mask 15; probe area) */
+#define WMAC_RXC_MAGIC      0x5852344Du /* "M4RX" */
+#define WMAC_RXS_MAGIC      0x5352344Du /* "M4RS" */
+#define WMAC_RX_VERSION     1u
+#define WMAC_RX_PRIORITY    ( tskIDLE_PRIORITY + 2 )
+#define WMAC_IRQ_EVT_BIT    6u          /* new IRQ-mux event bit (IRQ_EVT_LAST_BIT's number): the RX descriptor MSI */
+#define WMAC_IRQ_EVTS       7u          /* event count in irq_evt_cfg of the ON build (stock: IRQ_EVT_LAST_BIT = 6) */
+#define WMAC_RING_DESC      0x40u       /* descriptors at ring + 0x40 (head word at ring + 0) */
+#define WMAC_DESC_MAGIC     0x4D44u
+
+enum {  /* RXC words (host writes all, then RXC_GEN last) */
+    RXC_MAGIC = 0, RXC_GEN, RXC_FLAGS, RXC_TCMU_REC, RXC_VMASK, RXC_WIN_EP, RXC_SB_OFF, RXC_HREC_OFF, RXC_HMASK,
+    RXC_RING_OFF, RXC_TCMU_PSDU, RXC_TSLOT, RXC_HPSDU_OFF, RXC_HSLOT, RXC_EVT_BIT, RXC_STUCK_CYC, RXC_WORDS = 32
+};
+#define WMAC_RXF_ENABLE     1u          /* run (0: stop) */
+#define WMAC_RXF_MSI        2u          /* one IRQ-mux MSI per batch */
+#define WMAC_RXF_PSDU       4u          /* M3: PSDU log in TCMU, the M4 copies FCS-ok PSDUs by eDMA */
+#define WMAC_RXF_FLUSH      8u          /* M3: a non-posted read after each PSDU eDMA (ordering experiment) */
+#define WMAC_RXF_REC        16u         /* forward the record itself to the host's record log */
+#define WMAC_RXF_PSDU_ALL   32u         /* M3: copy every PSDU, also those with a bad VSPA FCS verdict */
+
+enum {  /* RXS words */
+    RXS_MAGIC = 0, RXS_VERSION, RXS_GEN_ACK, RXS_STATUS, RXS_ON, RXS_K, RXS_D, RXS_VHEAD, RXS_FORWARDED, RXS_LOST,
+    RXS_LAPS, RXS_STUCK, RXS_RESTARTS, RXS_BATCHES, RXS_MAX_BATCH, RXS_MSI, RXS_MSI_DEFER, RXS_MSI_OFF, RXS_PSDU_DMA,
+    RXS_DMA_ERR, RXS_LAST_ES, RXS_TOOLONG, RXS_CYC_MAX, RXS_CYC_SUM, RXS_SB_READS, RXS_IDLE_WAKES, RXS_TICK_WAKES,
+    RXS_EMPTY_WAKES, RXS_LOOPS, RXS_PARTIAL, RXS_WORDS = 32
+};
+
+/* descriptor (docs/HT_M4_MAC.md 4.3): 0 magic | d << 16, 1 VSPA record index k, 2 window offset of the PSDU (0: none),
+ * 3 length (14 b) | index in the A-MPDU << 14 (6 b) | MPDU count << 20 (6 b) | kind << 26 (4 b), 4 verdict,
+ * 5 sequence control | TID << 16 | valid bit 31 (M3 only), 6 BA (0), 7 M4 SysTick-cycle timestamp */
+#define WMAC_DK_RECORD      0u
+#define WMAC_DK_MPDU        1u
+#define WMAC_DV_FCS_OK      ( 1u << 0 )
+#define WMAC_DV_FIRST       ( 1u << 3 )
+#define WMAC_DV_LAST        ( 1u << 4 )
+#define WMAC_DV_DSSS        ( 1u << 8 )
+#define WMAC_DV_PSDU_M4     ( 1u << 9 )
+#define WMAC_DV_STATUS_SHIFT 12
+#define WMAC_DSC_VALID      ( 1u << 31 )
+
 void vWmacInit( void );
+void vWmacRxInit( void );
+void vWmacRxIdle( uint32_t now );   /* from the idle hook */
+uint32_t ulWmacCyc( void );         /* SysTick core-cycle time base (no DWT CYCCNT on this M4) */
 void vWmacMbox1Isr( uint32_t msb, uint32_t lsb );   /* from AviHndleMboxInterrupt */
 void vWmacMbox1AckIsr( void );
 
