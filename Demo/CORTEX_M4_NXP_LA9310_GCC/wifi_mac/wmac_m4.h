@@ -88,8 +88,13 @@ enum {  /* LDD words (the post-link tool tools/m4ld/m4ld_post.py writes them; ho
     LD_BSS0 = 20, LD_BSS1, LD_PROBE, LD_TAG, LD_NPAR,
     LD_PAR = 25,        /* 8 x { control-block word index, value } written after the load (start parameters) */
     LD_WIN_EP = 41, LD_SB_OFF, LD_CHK_CYC, LD_DWELL_TK, LD_PARK_CYC, LD_WAKE_CYC, LD_ABORT_MASK, LD_CHAN,
-    LD_WAKE_MSB, LD_NW_MIN, LD_SETTLE_CYC, LD_IMG_ID, LD_WORDS = 64
+    LD_WAKE_MSB, LD_NW_MIN, LD_SETTLE_CYC, LD_IMG_ID,
+    LD_IMG_N = 53,      /* the station's DMEM image (la9310-wifi docs/LDIMG.md): number of {DMEM byte address, value} pairs ... */
+    LD_IMG_EP,          /* ... and their EP address (host DDR, next to the blob); written after the .bss clear */
+    LD_WORDS = 64
 };
+#define WMAC_LD_IMG_MAX     64u         /* image store pairs at most (a -DWSTA_LDIMG=1 station has 5: its RX input words) */
+#define WMAC_LD_DMEM_BYTES  0x8000u     /* VCPU + IPPU DMEM as the M4 addresses it from WMAC_VSPA_DMEM */
 #define LD_F_BSS            1u          /* zero .bss by M4 stores while parked (plan item A5) */
 #define LD_F_VERIFY         2u          /* read the tag word back from DMEM after the load (parked) */
 #define LD_F_NOLOAD         4u          /* WM_LD_CYCLE: no DMA reload (park + wake only: the vendor's restart) */
@@ -103,7 +108,7 @@ enum {  /* LDS words (M4 -> host) */
     LS_NW1, LS_SB_READS,
     LS_ST_PARK = 32, LS_ST_WAKE = 37, LS_ST_NW = 42, LS_ST_LOAD = 47,   /* stats: n, min, max, sum lo, sum hi */
     LS_IPPU0 = 52, LS_XFRERR0, LS_STATUS0, LS_VERIFY, LS_RESTARTS, LS_SUP_STALLS, LS_SUP_POLLS, LS_TAG_SEEN,
-    LS_ABORT_CYC, LS_PARAMS, LS_WORDS = 64
+    LS_ABORT_CYC, LS_PARAMS, LS_IMG, LS_WORDS = 64
 };
 /* cycle log entry, 8 words: 0 cycle | result bits << 16 (LR_*), 1 park cycles, 2 wake cycles (to the boot reply),
  * 3 cycles from the wake word to the first nw change, 4 dma_go_stat at the park, 5 dma_fifo_stat at the park,

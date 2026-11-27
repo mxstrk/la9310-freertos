@@ -13,7 +13,10 @@
  *           host's runtime load do; here before the reload, with whatever the image left queued);
  *   load    the VSPA's own DMA engine, programmed by the M4 on channel LD_CHAN (7: the host loader's channel, see
  *           read_probe.py LOAD_CHAN), pulls each section from its EP address into DMEM; .bss is zeroed by M4 stores
- *           (LD_F_BSS) and the start words are written by M4 stores - the core is parked, nothing else masters DMEM;
+ *           (LD_F_BSS), then the image's store pairs (LD_IMG_N / LD_IMG_EP) and the start words are written by M4
+ *           stores - the core is parked, nothing else masters DMEM. A -DWSTA_LDIMG=1 station (la9310-wifi
+ *           docs/LDIMG.md) has no init code: its start state is this image, the post-link tool's blob with the image
+ *           words patched in plus the pairs of the words that live in .bss (m4ld_post.py image --target board);
  *   wake    any mailbox word starts the core at _start (crt0, main); the image's boot handshake answers the wake word
  *           (ping 0x0A -> (tag, 1)) on mailbox 1;
  *   check   the status block in host DDR (window + 0x80, the VSPA's mirror: read by the M4 over PCIe, never VSPA DMEM
@@ -233,6 +236,25 @@ static uint32_t ulLoad( uint32_t flags )
         }
         LDS[ LS_BSS_CYC ] = ulWmacCyc() - b0;
     }
+    if( LDD[ LD_IMG_N ] )   /* the station's DMEM image: the words in .bss, after its clear */
+    {
+        if( !( flags & LD_F_BSS ) || LDD[ LD_IMG_N ] > WMAC_LD_IMG_MAX )
+        {
+            return 0x40;
+        }
+        for( i = 0; i < LDD[ LD_IMG_N ]; i++ )
+        {
+            volatile uint32_t * t = ( volatile uint32_t * ) ( LDD[ LD_IMG_EP ] + 8u * i );
+
+            a = t[ 0 ];
+            if( ( a & 3u ) || a >= WMAC_LD_DMEM_BYTES )
+            {
+                return 0x41;
+            }
+            DMEM( a ) = t[ 1 ];
+        }
+    }
+    LDS[ LS_IMG ] = LDD[ LD_IMG_N ];
     for( i = 0; i < LDD[ LD_NPAR ] && i < 8; i++ )
     {
         DMEM( LDD[ LD_PROBE ] + 4u * LDD[ LD_PAR + 2 * i ] ) = LDD[ LD_PAR + 2 * i + 1 ];
