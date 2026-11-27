@@ -110,7 +110,14 @@ Set configCPU_CLOCK_HZ for 245760000
 #define configTICK_RATE_HZ                ((TickType_t)1000)
 #define configMAX_PRIORITIES              (5)
 #define configMINIMAL_STACK_SIZE          ((unsigned short)128)
+#ifdef LA9310_WIFI_MAC
+/* la9310-wifi docs/M4_LOADER.md: 16 KB heap in M4 TCMU (ucHeap in wifi_mac/wmac_m4.c, section .wmac_heap of
+ * la9310_host_pcie_mode_wifimac.ld); 10.3 KB were in use with the RX path */
+#define configTOTAL_HEAP_SIZE             ((size_t)(16 * 1024))
+#define configAPPLICATION_ALLOCATED_HEAP  1
+#else
 #define configTOTAL_HEAP_SIZE             ((size_t)(24 * 1024))
+#endif
 #define configMAX_TASK_NAME_LEN           (10)
 #define configUSE_TRACE_FACILITY          0
 #define configUSE_16_BIT_TICKS            0

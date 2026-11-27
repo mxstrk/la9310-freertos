@@ -16,8 +16,10 @@
 #define WMAC_CB_OFF         0x000u      /* control / status block, 64 words, M4 -> host */
 #define WMAC_CMD_OFF        0x100u      /* host -> M4 command block, 16 words */
 #define WMAC_RES_OFF        0x200u      /* results of the last command, 64 words */
-#define WMAC_BUF_OFF        0x1000u     /* 0x20002000..0x2000EFFF: probe buffers (52 KB) */
-#define WMAC_BUF_SIZE       0xD000u
+#define WMAC_BUF_OFF        0x1000u     /* 0x20002000..0x2000AFFF: probe buffers (36 KB; the heap is above, M4_LOADER.md) */
+#define WMAC_BUF_SIZE       0x9000u
+#define WMAC_HEAP_TCMU      0x2000B000u /* .wmac_heap (la9310_host_pcie_mode_wifimac.ld): 16 KB, never a probe target */
+#define WMAC_HEAP_END       0x2000F000u
 
 #define WMAC_MAGIC          0x434D344Du /* "M4MC" */
 #define WMAC_VERSION        1u
@@ -47,7 +49,81 @@ enum {
                        test of the host handler path; no ack exists for a plain MSI) */  /* a1 ticks: spin-loop iterations per tick at priority 1, at the top priority, with IRQs off */
     WM_SHADOW = 9,  /* S2: a1 record log in TCMU, a2 rec_mask, a3 EP record ring, a4 EP descriptor ring (head word at +0,
                        descriptors at +0x40), a5 ticks, a6 flags (bit 0 forward records, bit 1 descriptors) */
+    /* loader / supervisor (wmac_ld.c, la9310-wifi docs/M4_LOADER.md); the loader descriptor LDD is the host's */
+    WM_LD_PARK = 12,    /* park the station (DONE_SWRESET on mailbox 1); answer (0, 1) expected */
+    WM_LD_ABORT = 13,   /* (parked) abort every DMA channel, clear the DMA status words, abort the IPPU */
+    WM_LD_LOAD = 14,    /* (parked) DMA the LDD sections into DMEM, zero .bss (LD_F_BSS), write the start words */
+    WM_LD_WAKE = 15,    /* wake the parked core with the LDD wake word on mailbox 1 (answer = its boot reply) */
+    WM_LD_CHECK = 16,   /* start check: the status block's nw (host DDR window, read over PCIe) must move */
+    WM_LD_CYCLE = 17,   /* a1 cycles: park, abort, load, wake, check, dwell; a2 flags (LC_*); log at WMAC_LD_LOG */
+    WM_LD_SUP = 18,     /* supervisor: a1 ticks, a2 stall ticks: nw stalled -> park + reload + restart (counted) */
+    WM_LD_PEEK = 19,    /* (parked only) a1 DMEM byte address, a2 words, a3 TCMU destination: copy for the host */
+    WM_TXT = 20,        /* TX turnaround: a1 attempts, a2 gap cycles, a3 opcode word (0x4B000000 kick / 0x0A000000 ping),
+                           a4 reply timeout cycles; runs in the TX task (priority WMAC_TX_PRIORITY) */
+    WM_TXSELF = 21,     /* TX manager self-test: a1 case count; PHY header words of the cases into WMAC_TXM_OUT */
+    WM_TXSTEP = 23,     /* a1 steps of the TX manager (TXM block: magic "M4TM", ring, SB and TXC addresses; TM_FLAGS bit 0
+                           = no kick): the host may emulate the VSPA side in TCMU */
+    WM_SBLAT = 22,      /* a1 TCMU address of a status-block word that the VSPA rewrites (nw), a2 ticks: the idle hook
+                           logs (cycle, word) at each change into the probe buffer (notice latency) */
 };
+
+/* ---- loader (wmac_ld.c, docs/M4_LOADER.md) ---- */
+#define WMAC_LDD_OFF        0xC00u      /* 0x20001C00 host -> M4 loader descriptor, 64 words */
+#define WMAC_LDS_OFF        0xD00u      /* 0x20001D00 M4 -> host loader status, 64 words */
+#define WMAC_TXM_OFF        0xE00u      /* 0x20001E00 TX manager control / status, 128 words (wmac_tx.c) */
+#define WMAC_LD_LOG         0x20009000u /* cycle log, 128 x 32 B (probe-buffer area) */
+#define WMAC_LD_LOG_N       128u
+#define WMAC_TXM_OUT        0x20008000u /* WM_TXSELF output, 4 KB */
+#define WMAC_SBL_BUF        0x20002000u /* WM_SBLAT log: pairs (cycle, word), up to 3072 */
+#define WMAC_SBL_MAX        3072u
+#define WMAC_VSPA_DMEM      0x20400000u /* VCPU DMEM (IPPU DMEM at + 0x4000) as the M4 sees it: ONLY while parked */
+#define WMAC_LDD_MAGIC      0x444C344Du /* "M4LD" */
+#define WMAC_LDS_MAGIC      0x534C344Du /* "M4LS" */
+#define WMAC_LD_VERSION     1u
+#define WMAC_LD_SECS        4u
+
+enum {  /* LDD words (the post-link tool tools/m4ld/m4ld_post.py writes them; host -> M4) */
+    LD_MAGIC = 0, LD_VERSION, LD_NSEC, LD_FLAGS,
+    LD_SEC = 4,         /* 4 x { DMEM byte address, EP source address, bytes (16-B multiple), xfr_ctrl mode (0: DMEM) } */
+    LD_BSS0 = 20, LD_BSS1, LD_PROBE, LD_TAG, LD_NPAR,
+    LD_PAR = 25,        /* 8 x { control-block word index, value } written after the load (start parameters) */
+    LD_WIN_EP = 41, LD_SB_OFF, LD_CHK_CYC, LD_DWELL_TK, LD_PARK_CYC, LD_WAKE_CYC, LD_ABORT_MASK, LD_CHAN,
+    LD_WAKE_MSB, LD_NW_MIN, LD_SETTLE_CYC, LD_IMG_ID, LD_WORDS = 64
+};
+#define LD_F_BSS            1u          /* zero .bss by M4 stores while parked (plan item A5) */
+#define LD_F_VERIFY         2u          /* read the tag word back from DMEM after the load (parked) */
+#define LD_F_NOLOAD         4u          /* WM_LD_CYCLE: no DMA reload (park + wake only: the vendor's restart) */
+#define LD_F_NOABORT        8u          /* WM_LD_CYCLE: no M4 DMA abort */
+#define LD_F_STOPWEDGE      16u         /* WM_LD_CYCLE: stop at the first wedge */
+
+enum {  /* LDS words (M4 -> host) */
+    LS_MAGIC = 0, LS_VERSION, LS_PARKED, LS_LAST_OP, LS_LAST_ERR, LS_PARKS, LS_WAKES, LS_LOADS, LS_CYCLES, LS_OK,
+    LS_W_PARK, LS_W_ABORT, LS_W_DMA, LS_W_WAKE, LS_W_START, LS_PARK_CYC, LS_PARK_MSB, LS_PARK_LSB, LS_GO0, LS_FIFO0,
+    LS_COMP0, LS_GO1, LS_DMA_CYC, LS_DMA_ERR, LS_BSS_CYC, LS_WAKE_CYC, LS_WAKE_MSB, LS_WAKE_LSB, LS_NW_CYC, LS_NW0,
+    LS_NW1, LS_SB_READS,
+    LS_ST_PARK = 32, LS_ST_WAKE = 37, LS_ST_NW = 42, LS_ST_LOAD = 47,   /* stats: n, min, max, sum lo, sum hi */
+    LS_IPPU0 = 52, LS_XFRERR0, LS_STATUS0, LS_VERIFY, LS_RESTARTS, LS_SUP_STALLS, LS_SUP_POLLS, LS_TAG_SEEN,
+    LS_ABORT_CYC, LS_PARAMS, LS_WORDS = 64
+};
+/* cycle log entry, 8 words: 0 cycle | result bits << 16 (LR_*), 1 park cycles, 2 wake cycles (to the boot reply),
+ * 3 cycles from the wake word to the first nw change, 4 dma_go_stat at the park, 5 dma_fifo_stat at the park,
+ * 6 nw advance over the dwell, 7 load cycles (DMA + .bss + start words) */
+#define LR_PARK             ( 1u << 0 )
+#define LR_ABORT            ( 1u << 1 )
+#define LR_LOAD             ( 1u << 2 )
+#define LR_WAKE             ( 1u << 3 )
+#define LR_START            ( 1u << 4 )
+#define LR_RUN              ( 1u << 5 )   /* nw advanced by >= LD_NW_MIN over the dwell */
+
+/* ---- TX manager (wmac_tx.c) ---- */
+#define WMAC_TX_PRIORITY    ( tskIDLE_PRIORITY + 2 )   /* the MAC task priority (= the RX path's) */
+
+extern volatile uint32_t ulWmacMb1Cyc, ulWmacMb1Seen, ulWmacMb1Msb, ulWmacMb1Lsb;
+uint32_t ulWmacLdCmd( uint32_t op );    /* WM_LD_* (from the command task) */
+uint32_t ulWmacTxCmd( uint32_t op );    /* WM_TXT / WM_TXSELF / WM_SBLAT (from the command task) */
+void vWmacTxInit( void );
+void vWmacTxMbox1Isr( uint32_t msb, uint32_t lsb, uint32_t now );
+void vWmacTxIdle( uint32_t now );
 
 /* ---- RX MAC path (wmac_rx.c, la9310-wifi docs/M4_RX_PATH.md) ---- */
 #define WMAC_RXC_OFF        0x300u      /* host -> M4 RX configuration, 32 words (0x20001300) */

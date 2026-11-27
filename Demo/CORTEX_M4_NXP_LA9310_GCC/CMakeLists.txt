@@ -95,6 +95,12 @@ endif()
 
 if(LA9310_WIFI_MAC)
     SET(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}  -DLA9310_WIFI_MAC")
+    # la9310-wifi docs/M4_LOADER.md: the ON build links with its own LCF (heap in TCMU, wifi_mac/ code in the freed
+    # part of m_data); the OFF build keeps the stock LCF and stays byte-identical
+    if(NOT TURN_ON_STANDALONE_MODE)
+        string(REPLACE "la9310_host_pcie_mode.ld" "la9310_host_pcie_mode_wifimac.ld"
+               CMAKE_EXE_LINKER_FLAGS_RELEASE "${CMAKE_EXE_LINKER_FLAGS_RELEASE}")
+    endif()
 endif()
 
 # CXX MACRO
@@ -244,6 +250,9 @@ if(LA9310_WIFI_MAC)
     SET(LA9310_SOURCES ${LA9310_SOURCES}
         "${ProjDirPath}/wifi_mac/wmac_m4.c"
         "${ProjDirPath}/wifi_mac/wmac_rx.c"
+        "${ProjDirPath}/wifi_mac/wmac_ld.c"
+        "${ProjDirPath}/wifi_mac/wmac_tx.c"
+        "${ProjDirPath}/wifi_mac/wmac_txphy.c"
         )
 endif()
 

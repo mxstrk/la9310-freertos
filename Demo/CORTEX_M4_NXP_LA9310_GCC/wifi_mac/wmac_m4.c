@@ -38,7 +38,14 @@
 extern struct la9310_info * pLa9310Info;
 extern struct avi_hndlr * pAviHndlr;
 
-static volatile uint32_t ulMb1Cyc, ulMb1Seen, ulMb1AckCyc, ulMb1AckSeen;
+volatile uint32_t ulWmacMb1Cyc, ulWmacMb1Seen, ulWmacMb1Msb, ulWmacMb1Lsb;
+static volatile uint32_t ulMb1AckCyc, ulMb1AckSeen;
+#define ulMb1Cyc ulWmacMb1Cyc
+#define ulMb1Seen ulWmacMb1Seen
+
+/* The FreeRTOS heap of the ON build (configAPPLICATION_ALLOCATED_HEAP): 16 KB in M4 TCMU 0x2000B000, section
+ * .wmac_heap of la9310_host_pcie_mode_wifimac.ld (docs/M4_LOADER.md: the 24 KB it held in TCML hold wifi_mac/ code) */
+uint8_t ucHeap[ configTOTAL_HEAP_SIZE ] __attribute__( ( section( ".wmac_heap" ), aligned( 8 ) ) );
 static uint32_t ulIdlePrev;
 static pvEdmaHandle xEdma;
 
@@ -117,16 +124,23 @@ void vApplicationIdleHook( void )
     CB[ CB_IDLE_LAST ] = now;
     CB[ CB_IDLE_CALLS ]++;
     vWmacRxIdle( now );
+    vWmacTxIdle( now );
 }
 
 /* ---- mailbox 1 hooks, called from AviHndleMboxInterrupt (ISR context) ---- */
 void vWmacMbox1Isr( uint32_t msb, uint32_t lsb )
 {
-    ulMb1Cyc = cyc();
+    uint32_t now = cyc();
+
+    ulWmacMb1Msb = msb;
+    ulWmacMb1Lsb = lsb;
+    ulMb1Cyc = now;
+    dmb();
     ulMb1Seen++;
     CB[ CB_MB1_ISR ]++;
     CB[ CB_MB1_MSB ] = msb;
     CB[ CB_MB1_LSB ] = lsb;
+    vWmacTxMbox1Isr( msb, lsb, now );
 }
 
 void vWmacMbox1AckIsr( void )
@@ -551,6 +565,10 @@ static uint32_t ulCmdFill( void )
     volatile uint32_t * p = ( volatile uint32_t * ) CMD[ 1 ];
     uint32_t i, n = CMD[ 2 ], seed = CMD[ 3 ], sum = 0;
 
+    if( CMD[ 1 ] < WMAC_HEAP_END && CMD[ 1 ] + 4u * n > WMAC_HEAP_TCMU )
+    {
+        return 1;   /* the heap lives in TCMU in this build: never a fill target */
+    }
     for( i = 0; i < n; i++ )
     {
         p[ i ] = ulPat( seed, i );
@@ -716,6 +734,13 @@ static void vWmacTask( void * pv )
                 case WM_SHADOW: st = ulCmdShadow(); break;
                 case WM_SHARE: st = ulCmdShare(); break;
                 case WM_MSIV: st = ulCmdMsiVec(); break;
+                case WM_LD_PARK: case WM_LD_ABORT: case WM_LD_LOAD: case WM_LD_WAKE: case WM_LD_CHECK:
+                case WM_LD_CYCLE: case WM_LD_SUP: case WM_LD_PEEK:
+                    st = ulWmacLdCmd( c & 0xFF );
+                    break;
+                case WM_TXT: case WM_TXSELF: case WM_SBLAT: case WM_TXSTEP:
+                    st = ulWmacTxCmd( c & 0xFF );
+                    break;
                 case WM_RESET:
                     CB[ CB_IDLE_ACC ] = 0; CB[ CB_BUSY_GAPS ] = 0; CB[ CB_MAX_GAP ] = 0; CB[ CB_IDLE_CALLS ] = 0;
                     if( CMD[ 1 ] )
@@ -767,6 +792,7 @@ void vWmacInit( void )
         return;
     }
     vWmacRxInit();
+    vWmacTxInit();
     dmb();
     CB[ CB_MAGIC ] = WMAC_MAGIC;
 }
