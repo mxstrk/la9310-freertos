@@ -128,6 +128,18 @@ static int debug_getc( unsigned char * ch,
     return 1;
 }
 
+#ifdef LA9310_WIFI_MAC
+#include "serial_ns16550.h"
+int debug_rx_ready( void )   /* la9310-wifi: non-blocking "a character is waiting" */
+{
+    if( !s_debugConsole.inited )
+    {
+        return 0;
+    }
+    return ( IN_8( &( ( NS16550_t ) s_debugConsole.base )->lsr ) & SERIAL_LSR_DR ) != 0;
+}
+#endif
+
 int debug_getchar( unsigned char * ch )
 {
     /* Do nothing if the debug uart is not initialized.*/

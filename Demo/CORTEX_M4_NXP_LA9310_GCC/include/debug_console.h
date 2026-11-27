@@ -112,6 +112,9 @@ int debug_putchar( int ch );
  * @param   ch  Character to be written.
  * @return  Returns the character written.
  */
+#ifdef LA9310_WIFI_MAC
+int debug_rx_ready( void );
+#endif
 int debug_getchar( unsigned char * ch );
 
 void vMemlogWrite( const uint8_t * pucData,

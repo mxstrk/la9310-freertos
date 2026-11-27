@@ -11,6 +11,9 @@
 #include "debug_console.h"
 #include "la9310_irq.h"
 #include "semphr.h"
+#ifdef LA9310_WIFI_MAC
+    #include "../../wifi_mac/wmac_m4.h"
+#endif
 
 struct avi_hndlr * pAviHndlr = NULL;
 struct la9310_evt_hdlr VspaEvtHdlr;
@@ -345,6 +348,9 @@ void AviHndleMboxInterrupt( struct avi_hndlr * AviHndlr )
         log_dbg( "%s: Rcvd mbox1 from VSPA\n\r", __func__ );
         vspambox.msb = IN_32( &pVspaRegs->host_in_1_msb );
         vspambox.lsb = IN_32( &pVspaRegs->host_in_1_lsb );
+#ifdef LA9310_WIFI_MAC
+        vWmacMbox1Isr( vspambox.msb, vspambox.lsb );
+#endif
 
         if( pdTRUE != xQueueSendToBackFromISR( AviHndlr->VspaToCm4QMbox1,
                                                &vspambox, NULL ) )
@@ -379,6 +385,9 @@ void AviHndleMboxInterrupt( struct avi_hndlr * AviHndlr )
     else if( IN_32( &pVspaRegs->vspa_status ) & ( CM4_MBOX1_STATUS & AVI_MBOX_MONITOR_MASK ) )
     {
         log_dbg( "%s: Rcvd mbox1 ack\n\r", __func__ );
+#ifdef LA9310_WIFI_MAC
+        vWmacMbox1AckIsr();
+#endif
 
         if( 0 != uxQueueMessagesWaitingFromISR( AviHndlr->Cm4ToVspaQMbox1 ) )
         {

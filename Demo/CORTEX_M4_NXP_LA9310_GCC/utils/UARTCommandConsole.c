@@ -138,6 +138,15 @@ static void prvUARTCommandConsoleTask( void * pvParameters )
     for( ; ; )
     {
         /* Only interested in reading one character at a time. */
+#ifdef LA9310_WIFI_MAC
+        /* la9310-wifi: debug_getchar() spins on the UART's LSR.DR inside vSerialReadBlocking(), so the stock console
+         * takes every cycle the other tasks leave at priority 1 and the idle task never runs (tick profile on .124,
+         * la9310-wifi docs/M4_MAC_BRINGUP.md P1). Poll the line status once per tick instead. */
+        while( !debug_rx_ready() )
+        {
+            vTaskDelay( 1 );
+        }
+#endif
         while( debug_getchar( ( unsigned char * ) &cRxedChar ) == pdFALSE )
         {
         }

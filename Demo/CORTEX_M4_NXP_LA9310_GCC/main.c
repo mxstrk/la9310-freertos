@@ -37,6 +37,9 @@
     #include "la9310_v2h_test.h"
 #endif
 #include "la9310_avi.h"
+#ifdef LA9310_WIFI_MAC
+    #include "wifi_mac/wmac_m4.h"
+#endif
 #ifdef LA9310_ENABLE_COMMAND_LINE
     #include "UARTCommandConsole.h"
     #define mainUART_COMMAND_CONSOLE_STACK_SIZE       ( configMINIMAL_STACK_SIZE * 2 )
@@ -459,6 +462,10 @@ int iInitHandler ( void )
     {
         log_info( "Failed to create the rfnm rtc task\n\r" );
     }
+
+    #ifdef LA9310_WIFI_MAC
+        vWmacInit();    /* la9310-wifi: MAC CPU task + TCMU control block at 0x20001000 */
+    #endif
 
     #ifdef TURN_ON_HOST_MODE
     #ifdef RUN_V2H_TEST_APP

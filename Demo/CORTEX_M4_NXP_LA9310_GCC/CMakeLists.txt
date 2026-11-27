@@ -63,6 +63,13 @@ if(DEFINED ENV{LA9310_HOST_OWNS_MBOX0})
     SET(LA9310_HOST_OWNS_MBOX0 $ENV{LA9310_HOST_OWNS_MBOX0})
 endif()
 
+# la9310-wifi: the M4 as the Wi-Fi module's MAC CPU (wifi_mac/). OFF = nothing of it is built and the image is
+# byte-identical to the build without this block. Overridable from the environment like LA9310_HOST_OWNS_MBOX0.
+SET(LA9310_WIFI_MAC OFF)
+if(DEFINED ENV{LA9310_WIFI_MAC})
+    SET(LA9310_WIFI_MAC $ENV{LA9310_WIFI_MAC})
+endif()
+
 # C MACRO
 if(LA9310_TURN_ON_COMMAND_LINE)
     SET(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}  -D__NDEBUG -DLA9310_ENABLE_COMMAND_LINE")
@@ -84,6 +91,10 @@ endif()
 
 if(LA9310_HOST_OWNS_MBOX0)
     SET(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}  -DLA9310_HOST_OWNS_MBOX0")
+endif()
+
+if(LA9310_WIFI_MAC)
+    SET(CMAKE_C_FLAGS_RELEASE "${CMAKE_C_FLAGS_RELEASE}  -DLA9310_WIFI_MAC")
 endif()
 
 # CXX MACRO
@@ -226,6 +237,12 @@ if(RFIC)
         "${ProjDirPath}/drivers/rfic/rfic_demod.c"
         "${ProjDirPath}/drivers/rfic/rfic_cmd.c"
         "${ProjDirPath}/drivers/rfic/rfic_dac.c"
+        )
+endif()
+
+if(LA9310_WIFI_MAC)
+    SET(LA9310_SOURCES ${LA9310_SOURCES}
+        "${ProjDirPath}/wifi_mac/wmac_m4.c"
         )
 endif()
 

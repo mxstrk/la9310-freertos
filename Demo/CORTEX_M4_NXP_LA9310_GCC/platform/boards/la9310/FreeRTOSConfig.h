@@ -90,8 +90,17 @@
 
 #define configUSE_PREEMPTION              1
 #define configUSE_TIME_SLICING            1
+#ifdef LA9310_WIFI_MAC
+#define configUSE_IDLE_HOOK               1   /* la9310-wifi wifi_mac/: idle-cycle account (load probe) */
+#define INCLUDE_uxTaskGetStackHighWaterMark 1
+#else
 #define configUSE_IDLE_HOOK               0
+#endif
+#ifdef LA9310_WIFI_MAC
+#define configUSE_TICK_HOOK               1   /* la9310-wifi wifi_mac/: which task runs at each tick (profile) */
+#else
 #define configUSE_TICK_HOOK               0
+#endif
 /*
 nlm la9310 module is clocked with 122.88MHz external clock.
 configCPU_CLOCK_HZ is twice the clock frequency.
