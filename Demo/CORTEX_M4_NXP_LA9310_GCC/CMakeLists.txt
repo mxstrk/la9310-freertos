@@ -244,6 +244,7 @@ if(LA9310_WIFI_MAC)
     SET(LA9310_SOURCES ${LA9310_SOURCES}
         "${ProjDirPath}/wifi_mac/wmac_m4.c"
         "${ProjDirPath}/wifi_mac/wmac_rx.c"
+        "${ProjDirPath}/wifi_mac/vspa_dbg_msg3.c"
         )
 endif()
 

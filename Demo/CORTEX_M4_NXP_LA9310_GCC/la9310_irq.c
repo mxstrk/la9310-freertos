@@ -13,6 +13,9 @@
 #include "la9310_edma.h"
 #include "rfnm_rtc_ring.h"	/* RFNM_RTC_DOORBELL_MSG_UNIT_BIT */
 #include "rfnm_rf_ctrl.h"
+#ifdef LA9310_WIFI_MAC
+    #include "wifi_mac/vspa_dbg_msg3.h"
+#endif
 #ifdef TURN_ON_HOST_MODE
 #ifdef __RFIC
 #include "rfic_core.h"
@@ -125,7 +128,13 @@ void La9310MSG_1_IRQHandler( void )
 
 void La9310MSG_3_IRQHandler( void )
 {
+#ifdef LA9310_WIFI_MAC
+    /* la9310-wifi: VSPA debug proxy (wifi_mac/vspa_dbg_msg3.c); MSIR of message unit 3 is clear on read */
+    ( void ) IN_32( &pLa9310Info->msg_unit[ LA9310_MSG_UNIT3 ].msir );
+    vVspaDbgProxy();
+#else
     log_isr( "%s: MSG3 IRQ\n\r", __func__ );
+#endif
     NVIC_ClearPendingIRQ( IRQ_MSG3 );
     #if ARM_ERRATUM_838869
         dsb();

@@ -38,6 +38,7 @@
 #endif
 #include "la9310_avi.h"
 #ifdef LA9310_WIFI_MAC
+    #include "wifi_mac/vspa_dbg_msg3.h"
     #include "wifi_mac/wmac_m4.h"
 #endif
 #ifdef LA9310_ENABLE_COMMAND_LINE
@@ -387,6 +388,10 @@ int iInitHandler ( void )
     #endif
     #endif //TURN_ON_STANDALONE_MODE
 
+#ifdef LA9310_WIFI_MAC
+    /* la9310-wifi: the la9310_debug VSPA debug proxy (MSG3 interrupt, struct pointer in SCRATCHRW32) */
+    vVspaDbgProxyInit( ( ( struct ccsr_dcr * ) pLa9310Info->pxDcr )->ulScratchrw );
+#endif
     vInitMsgUnit();
     /* LA9310_SYNC_TIME_MODE is defined by no build config, which left the
      * sw-cmd mailbox dispatcher dead in every image; the VSPA_DBG debug
