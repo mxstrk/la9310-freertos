@@ -120,6 +120,9 @@ static inline uint32_t ulWmacTxmNext( const WmacTxm * t )
 /* (ATX mode) one step; called by ulWmacTxmStep when io->atx. 1 = kick, 2 = call again soon (an answer's record) */
 uint32_t ulWmacAtxStep( WmacTxm * t, const WmacTxmIo * io, uint32_t host_head );
 void vWmacAtxReset( WmacTxm * t, const WmacTxmIo * io );
+/* (ATX2) prebuild the next A-MPDU's new MPDUs into the free assembly buffer while a PPDU is on air: after the kick
+ * and on every wake while busy (la9310-wifi docs/W32_ATX2.md); at most max MPDUs. -> MPDUs added */
+uint32_t ulWmacAtxPre( WmacTxm * t, const WmacTxmIo * io, uint32_t max );
 
 /* the TX task's wake from the idle hook (la9310-wifi docs/PH3_HOST.md 4.1, 4.2): one compare per input (st_head, the
  * host's head, its generation, the restart sequence), so two inputs that change in the same idle interval cannot

@@ -15,6 +15,17 @@
  * or MPDUs were given up, and reports one status per MPDU in request order (attempts, the A-MPDU's length / acked count
  * on the first MPDU of each PPDU for minstrel_ht).
  *
+ * ATX2 (la9310-wifi docs/W32_ATX2.md): (1) the next A-MPDU's new MPDUs are prebuilt into the free assembly buffer while
+ * a PPDU is on air (ulWmacAtxPre, called by the TX task right after the kick); at the answer the holes and late MPDUs
+ * of the same group are copied in front of the prebuilt part (into the free buffer's tail when the buffers are
+ * adjacent) or, when there is no room in front, the prebuilt part is dropped and the A-MPDU assembled anew; (2) a
+ * per-MPDU two-rate chain from the host's rate control (RQ_RATE: MCS0 | MCS1 << 8 | n0 << 12: n0 tries at MCS0, the
+ * rest at MCS1; aggregation groups by the MCS of the MPDU's next try); (3) TF_SOLO: a rate-control probe goes out as a
+ * PPDU of its own (no aggregation, from its slot) while it is at its probe rate, then falls back to MCS1 like any
+ * MPDU; (4) the minstrel_ht report: every PPDU's MPDUs / acked (a BAR's BA adds its acks) per MCS, carried by the
+ * first MPDU that completes at that MCS (never lost with the MPDUs that stay pending); a probe carries its own probe
+ * tries.
+ *
  * Pure C (no RTOS, no hardware): the window, the copy and the record lookup come in through WmacAtxIo; also compiled by
  * test/test_wmac_atx.py on the host.
  */
@@ -24,6 +35,9 @@
 #include <stdint.h>
 
 #define TF_AGG              32u     /* request flag: an MPDU of a TX block-ack session (needs TF_HT): aggregatable */
+#define TF_SOLO             64u     /* (ATX2, with TF_AGG) a rate-control probe: alone while at MCS0 (its n0 tries) */
+#define RQR_MCS1( r )       ( ( ( r ) >> 8 ) & 7u )     /* (ATX2) RQ_RATE of an aggregatable MPDU: the second rate */
+#define RQR_N0( r )         ( ( ( r ) >> 12 ) & 15u )   /* tries at MCS0 (RQ_RATE & 7) before MCS1; 0 = all at MCS0 */
 #define RQF_AGGBIT          ( 1u << 9 )
 enum { RQ_W0 = 13, RQ_FCS = 14, RQ_SNT = 15 };      /* (ATX) MPDU word 0 (FC | Duration), its FCS, SN | TID << 12 */
 
@@ -35,7 +49,7 @@ enum { RQ_W0 = 13, RQ_FCS = 14, RQ_SNT = 15 };      /* (ATX) MPDU word 0 (FC | D
 #define WMAC_ATX_NSYM_MAX   1362u   /* the spoofed L-SIG LENGTH 3 N_SYM + 9 <= 4095 */
 
 /* per-ring-entry state */
-enum { AS_FREE = 0, AS_NEW, AS_PEND, AS_INFL, AS_DONE };
+enum { AS_FREE = 0, AS_NEW, AS_PEND, AS_INFL, AS_DONE, AS_PB };      /* AS_PB: in the prebuilt part (ATX2) */
 /* the PPDU in flight */
 enum { AK_NONE = 0, AK_SINGLE, AK_AMPDU, AK_BAR };
 
@@ -54,6 +68,9 @@ typedef struct WmacAtxIo
     void ( * copy )( const WmacTxmIo * io, uint32_t dst_off, uint32_t src_off, uint32_t bytes );
     /* the VSPA's record k (16 words): 1 = w filled, 0 = not yet there, -1 = gone */
     int ( * rec )( const WmacTxmIo * io, uint32_t k, uint32_t * w );
+    /* (ATX2) the host's OFDM gain words per HT modulation (BPSK, QPSK, 16-QAM, 64-QAM: 4 x 3 words; NULL or word 0 = 0:
+     * none): an A-MPDU / probe at an MCS other than its first MPDU's request MCS0 takes its modulation's gains */
+    volatile const uint32_t * gain;
 } WmacAtxIo;
 
 typedef struct
@@ -70,6 +87,13 @@ typedef struct
     uint32_t scan;                  /* requests read (free running) */
     uint32_t kind, tid, n, cur[ WMAC_ATX_SUB_MAX ], abuf, mcs, wait, ans_res, ans_rec, level, nw, bagen;
     uint32_t ampdus, mpdus, ba_ok, ba_none, bars, bar_ok, mpdu_retry, mpdu_drop, ba_bad, waits;
+    /* (ATX2) the prebuilt part: its buffer, group, PSDU start p (window offset: its first MPDU at p + 32), MPDUs */
+    uint32_t pb_n, pb_buf, pb_tid, pb_mcs, pb_p, pb_lim, pb_tot, if_s, solo;
+    uint16_t pbend[ WMAC_ATX_RING_MAX ];    /* an AS_PB entry's end (octets behind p) */
+    uint16_t acc_len[ 8 ], acc_ack[ 8 ];    /* MPDU transmissions / acked per MCS not yet reported */
+    /* (ATX2 counters) PPDUs with a prebuilt part, MPDUs out of it, MPDUs put in front of it, parts rebuilt, octets
+     * copied while a PPDU was on air / between an answer and the kick, probe PPDUs, MPDU tries at MCS1 */
+    uint32_t pb_ppdus, pb_mpdus, pb_front, pb_rebuild, cpy_pre, cpy_gap, solos, fallbacks;
 } WmacAtx;
 
 /* the FCS change of setting the Retry bit (FC octet 1 bit 3) of an MPDU of len octets incl. its FCS */

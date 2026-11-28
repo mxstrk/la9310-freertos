@@ -72,6 +72,11 @@ enum {
     TM_BAR_GAIN = 52,   /* host: the OFDM 24 Mbit/s gain words (the BlockAckReq), 3 words */
     TM_BAGEN = 55,      /* host: + 1 after a change of TM_BA / TM_BAR_GAIN */
     TM_AMPDUS = 56, TM_AMPDU_MPDUS, TM_BA_OK, TM_BA_NONE, TM_BARS, TM_BAR_OK, TM_MPDU_RETRY, TM_MPDU_DROP,
+    /* (ATX2, la9310-wifi docs/W32_ATX2.md; words 64.. are free in the ATX mode: its ring is at 0x2000A000) PPDUs with a
+     * prebuilt part, MPDUs out of it, MPDUs put in front of it, parts rebuilt, octets copied while a PPDU was on air /
+     * between an answer and the kick, probe PPDUs, MPDU tries at the second rate */
+    TM_PB_PPDUS = 64, TM_PB_MPDUS, TM_PB_FRONT, TM_PB_REBUILD, TM_CPY_PRE, TM_CPY_GAP, TM_SOLOS, TM_FALLBACKS,
+    TM_GAIN_TAB = 72,   /* host (ATX2): OFDM gain words per HT modulation, BPSK / QPSK / 16-QAM / 64-QAM x 3 (72..83) */
     TM_WORDS = 128
 };
 #define TMF_NOKICK          1u      /* host emulation of the VSPA side (WM_TXSTEP tests): no kick */
@@ -81,6 +86,8 @@ enum {
 #define TMC_NEXT            1u      /* TM_NEXT is published */
 #define TMF_ATX             8u      /* the station image streams own PSDUs and takes a BA (make STA_ATX=1): the ATX mode */
 #define TMC_ATX             2u      /* this M4 has the ATX mode (A-MPDU TX) */
+#define TMF_NOPB            16u     /* (ATX2) host: no prebuild (A/B) */
+#define TMC_ATX2            4u      /* (ATX2) the prebuild, the two-rate chain (RQ_RATE) and TF_SOLO probes */
 
 static WmacTxm T;
 static WmacTxmIo IO;
@@ -198,6 +205,14 @@ static void vPublish( void )
         TXM[ TM_MPDU_RETRY ] = T.a.mpdu_retry;
         TXM[ TM_MPDU_DROP ] = T.a.mpdu_drop;
         TXM[ TM_ATXDBG ] = ( T.a.ba_bad & 0xFFFFu ) | T.a.waits << 16;
+        TXM[ TM_PB_PPDUS ] = T.a.pb_ppdus;
+        TXM[ TM_PB_MPDUS ] = T.a.pb_mpdus;
+        TXM[ TM_PB_FRONT ] = T.a.pb_front;
+        TXM[ TM_PB_REBUILD ] = T.a.pb_rebuild;
+        TXM[ TM_CPY_PRE ] = T.a.cpy_pre;
+        TXM[ TM_CPY_GAP ] = T.a.cpy_gap;
+        TXM[ TM_SOLOS ] = T.a.solos;
+        TXM[ TM_FALLBACKS ] = T.a.fallbacks;
     }
 }
 
@@ -220,6 +235,7 @@ static void vTakeConfig( void )
         AIO.ba = TXM + TM_BA;
         AIO.copy = vAtxCopy;
         AIO.rec = iAtxRec;
+        AIO.gain = TXM + TM_GAIN_TAB;
 #ifndef WMAC_HOST_SHIM
         if( !xTxEdma )
         {
@@ -269,6 +285,14 @@ static void vWmacTxStep( void )
         if( r == 1 )
         {
             vKick();
+        }
+        if( r != 2 && IO.atx && !( TXM[ TM_FLAGS ] & TMF_NOPB ) )
+        {   /* (ATX2) the next A-MPDU's new MPDUs while this PPDU is on air, one at a time (the RX task, same
+             * priority, gets the CPU between two copies); it stops when the answer is there */
+            while( ulWmacAtxPre( &T, &IO, 1 ) )
+            {
+                taskYIELD();
+            }
         }
         ulTxAgain = r == 2;     /* (the RX task has not taken it: the task lets it run, then steps again) */
     }
@@ -645,7 +669,7 @@ void vWmacTxInit( void )
         TXM[ i ] = 0;
     }
     vWmacTxmInit( &T, 0xACE1u );
-    TXM[ TM_CAPS ] = TMC_NEXT | TMC_ATX;
+    TXM[ TM_CAPS ] = TMC_NEXT | TMC_ATX | TMC_ATX2;
     if( xTaskCreate( vTxTask, "wmtx", configMINIMAL_STACK_SIZE * 2, NULL, WMAC_TX_PRIORITY, &xTxTask ) != pdPASS )
     {
         xTxTask = 0;

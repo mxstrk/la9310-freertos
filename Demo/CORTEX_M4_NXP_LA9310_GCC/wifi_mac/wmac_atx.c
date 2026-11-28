@@ -94,6 +94,39 @@ static void vPutFcs( const WmacTxmIo * io, uint32_t off, uint32_t fcs )
     }
 }
 
+static uint32_t ulTidOf( volatile const uint32_t * q )
+{
+    return ( q[ RQ_SNT ] >> 12 ) & 15u;
+}
+
+/* (ATX2) the MCS of try number `tries` (0 = the first) of an aggregatable MPDU: n0 tries at MCS0, then MCS1 */
+static uint32_t ulEff( volatile const uint32_t * q, uint32_t tries )
+{
+    uint32_t r = q[ RQ_RATE ], n0 = RQR_N0( r );
+
+    return ( n0 && tries >= n0 ) ? RQR_MCS1( r ) : r & 7u;
+}
+
+/* (ATX2) try number `tries` of a rate-control probe goes out alone (its probe rate), not in an A-MPDU */
+static uint32_t ulSoloTry( volatile const uint32_t * q, uint32_t tries )
+{
+    uint32_t n0 = RQR_N0( q[ RQ_RATE ] );
+
+    return ( q[ RQ_FLAGS ] & TF_SOLO ) && ( n0 == 0 || tries < n0 );
+}
+
+/* where the next MPDU of an A-MPDU goes (its delimiter 4 octets before) behind `total` octets: 32-octet aligned */
+static uint32_t ulNextPos( uint32_t total )
+{
+    return ( ( ( total + 3u ) & ~3u ) + 4u + 31u ) & ~31u;
+}
+
+/* the octets an A-MPDU of `total` octets occupies with one more MPDU of len octets appended */
+static uint32_t ulGrow( uint32_t total, uint32_t len )
+{
+    return ulNextPos( total ) + len;
+}
+
 /* the TID's WinStart: the oldest SN still pending (ring order = SN order of the TID), else the next one */
 static uint32_t ulWs( const WmacTxm * t, const WmacTxmIo * io, uint32_t tid )
 {
@@ -105,12 +138,126 @@ static uint32_t ulWs( const WmacTxm * t, const WmacTxmIo * io, uint32_t tid )
         uint32_t k = i & io->rmask;
         volatile uint32_t * q = pxRq( io, i );
 
-        if( a->st[ k ] != AS_DONE && ( q[ RQ_FLAGS ] & TF_AGG ) && ( ( q[ RQ_SNT ] >> 12 ) & 15u ) == tid )
+        if( a->st[ k ] != AS_DONE && ( q[ RQ_FLAGS ] & TF_AGG ) && ulTidOf( q ) == tid )
         {
             return q[ RQ_SNT ] & 0xFFFu;
         }
     }
     return ( a->ses[ tid ].last_sn + 1u ) & 0xFFFu;
+}
+
+/* ring entry i is a member of the A-MPDU group (tid, mcs) with WinStart ws: aggregatable, its next try at mcs, not a
+ * probe's solo try, inside the recipient's window */
+static uint32_t ulMember( const WmacTxm * t, const WmacTxmIo * io, uint32_t i, uint32_t tid, uint32_t mcs, uint32_t ws )
+{
+    volatile uint32_t * r = pxRq( io, i );
+    uint32_t tr = t->a.tries[ i & io->rmask ];
+
+    return ( r[ RQ_FLAGS ] & TF_AGG ) && ulTidOf( r ) == tid && !ulSoloTry( r, tr ) && ulEff( r, tr ) == mcs &&
+           ( ( ( r[ RQ_SNT ] & 0xFFFu ) - ws ) & 0xFFFu ) < t->a.ses[ tid ].buf;
+}
+
+/* the PPDU-time / peer limit of an A-MPDU of TID tid at mcs in `room` octets */
+static uint32_t ulLim( const WmacTxm * t, uint32_t tid, uint32_t mcs, uint32_t room )
+{
+    static const uint16_t nd[ 8 ] = { 26, 52, 78, 104, 156, 208, 234, 260 };
+    uint32_t lim = ( WMAC_ATX_NSYM_MAX * nd[ mcs & 7u ] - 22u ) / 8u;     /* the PPDU time */
+
+    if( t->a.ses[ tid ].max_len && t->a.ses[ tid ].max_len < lim )
+    {
+        lim = t->a.ses[ tid ].max_len;
+    }
+    return room < lim ? room : lim;
+}
+
+/* an assembly buffer's room from its start (the copies' 32-octet rounding and the 9 tail words behind the end) */
+static uint32_t ulRoom( const WmacAtxIo * x )
+{
+    return x->asm_size - WMAC_TXM_ROOM - 4u * 9u - 64u;
+}
+
+/* the two assembly buffers lie back to back (buffer 1 right behind buffer 0): its front room reaches into buffer 0 */
+static uint32_t ulAdjacent( const WmacAtxIo * x )
+{
+    return x->asm_off[ 1 ] == x->asm_off[ 0 ] + x->asm_size;
+}
+
+static void vCopy( WmacTxm * t, const WmacTxmIo * io, uint32_t dst, uint32_t src, uint32_t n, uint32_t pre )
+{
+    io->atx->copy( io, dst, src, n );
+    if( pre )
+    {
+        t->a.cpy_pre += n;
+    }
+    else
+    {
+        t->a.cpy_gap += n;
+    }
+}
+
+static void vNulls( const WmacTxmIo * io, uint32_t p, uint32_t from, uint32_t to )
+{
+    while( from & 3u )
+    {
+        vPut8( io, p + from, 0 );
+        from++;
+    }
+    for( ; from < to; from += 4u )
+    {
+        W32( io->win, ( p + from ) / 4u ) = NULL_DELIM;
+    }
+}
+
+/* ring entry i as the next subframe of the A-MPDU at window offset p behind `pos` octets: null delimiters so that the
+ * MPDU starts 32-octet aligned, its delimiter, the MPDU by eDMA, the Retry bit and its FCS on a retransmission;
+ * -> the new end (octets behind p) */
+static uint32_t ulPutSub( WmacTxm * t, const WmacTxmIo * io, uint32_t p, uint32_t pos, uint32_t i, uint32_t pre )
+{
+    volatile uint32_t * q = pxRq( io, i );
+    uint32_t k = i & io->rmask, len = q[ RQ_LEN ], b = ulNextPos( pos ), fcs = q[ RQ_FCS ];
+
+    vNulls( io, p, pos, b - 4u );
+    W32( io->win, ( p + b - 4u ) / 4u ) = ulWmacAtxDelim( len );
+    vBarrier();
+    vCopy( t, io, p + b, q[ RQ_OFF0 ], ( len + 31u ) & ~31u, pre );
+    if( t->a.tries[ k ] )
+    {   /* a retransmission: the Retry bit and its FCS */
+        W32( io->win, ( p + b ) / 4u ) = q[ RQ_W0 ] | FC_RETRY;
+        fcs ^= ulWmacAtxRetryFcs( len );
+    }
+    vPutFcs( io, p + b + len - 4u, fcs );
+    return b + len;
+}
+
+/* the end of an A-MPDU at p: zero pad octets, then the 9 zero words of the bit stage's tail */
+static void vTail( const WmacTxmIo * io, uint32_t p, uint32_t end )
+{
+    uint32_t j;
+
+    while( end & 3u )
+    {
+        vPut8( io, p + end, 0 );
+        end++;
+    }
+    for( j = 0; j < 9u; j++ )
+    {
+        W32( io->win, ( p + end ) / 4u + j ) = 0;
+    }
+    vBarrier();
+}
+
+/* the A-MPDU of a->cur[0..n) at window offset p: -> its PSDU octets */
+static uint32_t ulAssemble( WmacTxm * t, const WmacTxmIo * io, uint32_t p )
+{
+    WmacAtx * a = &t->a;
+    uint32_t pos = 0, j;
+
+    for( j = 0; j < a->n; j++ )
+    {
+        pos = ulPutSub( t, io, p, pos, a->cur[ j ], 0 );
+    }
+    vTail( io, p, pos );
+    return pos;
 }
 
 static void vStatus( WmacTxm * t, const WmacTxmIo * io, uint32_t i )
@@ -155,25 +302,75 @@ static void vDone( WmacAtx * a, uint32_t k, uint32_t res )
     a->res[ k ] = ( uint8_t ) res;
 }
 
-/* the BA (ssn, bitmap) over the MPDUs sent of TID tid (tries > 0, not done): acked ones done, the others pending or
- * given up (tries spent: done NOACK, the window must move: a BAR); the PPDU's counts on its first MPDU */
+/* (ATX2) the prebuilt part back to new MPDUs (a session change, a restart, no room in front of it) */
+static void vPbDrop( WmacTxm * t, const WmacTxmIo * io )
+{
+    WmacAtx * a = &t->a;
+    uint32_t i;
+
+    for( i = t->tail; i != a->scan; i++ )
+    {
+        if( a->st[ i & io->rmask ] == AS_PB )
+        {
+            a->st[ i & io->rmask ] = AS_NEW;
+        }
+    }
+    a->pb_n = 0;
+    a->pb_tot = 0;
+}
+
+static uint32_t ulMin255( uint32_t v )
+{
+    return v > 255u ? 255u : v;
+}
+
+/* the BA (ssn, bitmap) over a->cur (the MPDUs of the PPDU, or the pending ones a BAR's BA speaks for): acked ones
+ * done, the others pending or given up (tries spent: done NOACK, the window must move: a BAR). The minstrel_ht report
+ * (ATX2): every A-MPDU's MPDUs and acked ones go into the per-MCS sums (a BAR's BA adds only its acks: the MPDUs were
+ * counted with their PPDU); the first MPDU of cur that completes now at an MCS with a sum carries it; a probe's solo
+ * tries are its own report */
 static void vApplyBa( WmacTxm * t, const WmacTxmIo * io, uint32_t tid, uint32_t ssn, uint32_t lo, uint32_t hi,
                       uint32_t have )
 {
     WmacAtx * a = &t->a;
-    uint32_t j, nack = 0;
+    uint32_t j;
 
     for( j = 0; j < a->n; j++ )
     {
-        uint32_t i = a->cur[ j ], k = i & io->rmask, d = ( ( pxRq( io, i )[ RQ_SNT ] & 0xFFFu ) - ssn ) & 0xFFFu;
-        uint32_t ok = have && d < 64u && ( ( d < 32u ? lo >> d : hi >> ( d - 32u ) ) & 1u );
+        uint32_t i = a->cur[ j ], k = i & io->rmask;
+        volatile uint32_t * q = pxRq( io, i );
+        uint32_t d = ( ( q[ RQ_SNT ] & 0xFFFu ) - ssn ) & 0xFFFu, tr = a->tries[ k ] ? a->tries[ k ] - 1u : 0u;
+        uint32_t ok = have && d < 64u && ( ( d < 32u ? lo >> d : hi >> ( d - 32u ) ) & 1u ), m = ulEff( q, tr );
 
+        if( ulSoloTry( q, tr ) )
+        {
+            if( a->kind != AK_BAR )
+            {   /* a probe's own report: its solo tries (minstrel_ht's sample attempts) and whether one was acked */
+                a->plen[ k ] = ( uint8_t ) ulMin255( a->plen[ k ] + 1u );
+                a->pack[ k ] = ( uint8_t ) ok;
+                a->car[ k ] = 1;
+            }
+            else if( ok )
+            {
+                a->pack[ k ] = 1;
+            }
+        }
+        else
+        {
+            if( a->kind != AK_BAR && a->acc_len[ m ] < 0xFFFFu )
+            {
+                a->acc_len[ m ]++;
+            }
+            if( ok && a->acc_ack[ m ] < a->acc_len[ m ] )
+            {
+                a->acc_ack[ m ]++;
+            }
+        }
         if( ok )
         {
             vDone( a, k, S_ACKED );
-            nack++;
         }
-        else if( a->tries[ k ] >= pxRq( io, i )[ RQ_RLIM ] )
+        else if( a->tries[ k ] >= q[ RQ_RLIM ] )
         {
             vDone( a, k, S_NOACK );
             a->mpdu_drop++;
@@ -185,15 +382,23 @@ static void vApplyBa( WmacTxm * t, const WmacTxmIo * io, uint32_t tid, uint32_t 
             a->mpdu_retry++;
         }
     }
-    if( a->n )
-    {   /* the counts of the A-MPDU (or, after a BAR, of the MPDUs its BA spoke for) on its first MPDU */
-        for( j = 0; j < a->n; j++ )
-        {
-            uint32_t k = a->cur[ j ] & io->rmask;
+    for( j = 0; j < a->n; j++ )
+    {   /* the carriers: the first MPDU completed now at an MCS with a sum (not a probe: it has its own) */
+        uint32_t i = a->cur[ j ], k = i & io->rmask, m;
+        volatile uint32_t * q = pxRq( io, i );
 
-            a->plen[ k ] = ( uint8_t ) a->n;
-            a->pack[ k ] = ( uint8_t ) nack;
-            a->car[ k ] = j == 0;
+        if( a->st[ k ] != AS_DONE || ( q[ RQ_FLAGS ] & TF_SOLO ) )
+        {
+            continue;
+        }
+        m = ulEff( q, a->tries[ k ] - 1u );
+        if( a->acc_len[ m ] )
+        {
+            a->car[ k ] = 1;
+            a->plen[ k ] = ( uint8_t ) ulMin255( a->acc_len[ m ] );
+            a->pack[ k ] = ( uint8_t ) ( a->acc_ack[ m ] < a->plen[ k ] ? a->acc_ack[ m ] : a->plen[ k ] );
+            a->acc_len[ m ] = ( uint16_t ) ( a->acc_len[ m ] - a->plen[ k ] );
+            a->acc_ack[ m ] = ( uint16_t ) ( a->acc_ack[ m ] - a->pack[ k ] );
         }
     }
 }
@@ -225,57 +430,8 @@ static uint32_t ulBar( WmacTxm * t, const WmacTxmIo * io, uint32_t tid )
         W32( io->win, off / 4u + 6u + i ) = 0;
     }
     vBarrier();
+    t->a.if_s = off;
     return off;
-}
-
-/* the A-MPDU of a->cur[0..n) into assembly buffer abuf: -> its PSDU octets */
-static uint32_t ulAssemble( WmacTxm * t, const WmacTxmIo * io )
-{
-    WmacAtx * a = &t->a;
-    const WmacAtxIo * x = io->atx;
-    uint32_t p = x->asm_off[ a->abuf ] + WMAC_TXM_ROOM, pos = 0, j, end = 0;
-
-    for( j = 0; j < a->n; j++ )
-    {
-        volatile uint32_t * q = pxRq( io, a->cur[ j ] );
-        uint32_t k = a->cur[ j ] & io->rmask, len = q[ RQ_LEN ], b = ( pos + 4u + 31u ) & ~31u, fcs = q[ RQ_FCS ];
-
-        while( pos + 4u < b )
-        {
-            W32( io->win, ( p + pos ) / 4u ) = NULL_DELIM;
-            pos += 4u;
-        }
-        W32( io->win, ( p + pos ) / 4u ) = ulWmacAtxDelim( len );
-        vBarrier();
-        x->copy( io, p + b, q[ RQ_OFF0 ], ( len + 31u ) & ~31u );
-        if( a->tries[ k ] )
-        {   /* a retransmission: the Retry bit and its FCS */
-            W32( io->win, ( p + b ) / 4u ) = q[ RQ_W0 ] | FC_RETRY;
-            fcs ^= ulWmacAtxRetryFcs( len );
-        }
-        vPutFcs( io, p + b + len - 4u, fcs );
-        end = b + len;
-        pos = end;
-        while( pos & 3u )
-        {
-            vPut8( io, p + pos, 0 );
-            pos++;
-        }
-    }
-    for( j = 0; j < 9u; j++ )
-    {
-        W32( io->win, ( p + pos ) / 4u + j ) = 0;       /* the bit stage's tail / pad words */
-    }
-    vBarrier();
-    return end;
-}
-
-/* the octets an A-MPDU of the first n of cur occupies with one more MPDU of len octets appended */
-static uint32_t ulGrow( uint32_t total, uint32_t len )
-{
-    uint32_t b = ( ( ( total + 3u ) & ~3u ) + 4u + 31u ) & ~31u;
-
-    return b + len;
 }
 
 static void vTakeSessions( WmacTxm * t, const WmacTxmIo * io )
@@ -283,6 +439,7 @@ static void vTakeSessions( WmacTxm * t, const WmacTxmIo * io )
     WmacAtx * a = &t->a;
     uint32_t i;
 
+    vPbDrop( t, io );                   /* (ATX2: the prebuilt part was framed for the old parameters) */
     for( i = 0; i < WMAC_ATX_TIDS; i++ )
     {
         uint32_t w0 = io->atx->ba[ 2u * i ], w1 = io->atx->ba[ 2u * i + 1u ];
@@ -304,6 +461,22 @@ static void vTakeSessions( WmacTxm * t, const WmacTxmIo * io )
         if( s->max_sub == 0 || s->max_sub > WMAC_ATX_SUB_MAX )
         {
             s->max_sub = WMAC_ATX_SUB_MAX;
+        }
+    }
+}
+
+/* (ATX2) the gain words of the PPDU's MCS from the host's table (else the request's, of its MCS0) */
+static void vGainFor( WmacTxm * t, const WmacTxmIo * io, uint32_t mcs )
+{
+    static const uint8_t mod[ 8 ] = { 0, 1, 1, 2, 2, 3, 3, 3 };
+    volatile const uint32_t * g = io->atx->gain;
+    uint32_t w;
+
+    if( g && g[ 0 ] )
+    {
+        for( w = 0; w < 3u; w++ )
+        {
+            t->rq[ RQ_GAIN + w ] = g[ 3u * mod[ mcs & 7u ] + w ];
         }
     }
 }
@@ -331,6 +504,12 @@ static uint32_t ulSend( WmacTxm * t, const WmacTxmIo * io )
     return 1;
 }
 
+/* the buffer for a PPDU assembled now: not the one holding the prebuilt part, else not the last one */
+static uint32_t ulFreeBuf( const WmacAtx * a )
+{
+    return a->pb_n ? a->pb_buf ^ 1u : a->abuf ^ 1u;
+}
+
 /* the BlockAckReq of tid (SSN = its WinStart); its BA speaks for the MPDUs sent before that are still pending */
 static uint32_t ulSendBar( WmacTxm * t, const WmacTxmIo * io, uint32_t tid )
 {
@@ -340,18 +519,19 @@ static uint32_t ulSendBar( WmacTxm * t, const WmacTxmIo * io, uint32_t tid )
 
     a->kind = AK_BAR;
     a->tid = tid;
+    a->solo = 0;
     a->n = 0;
     for( i = t->tail; i != a->scan && a->n < WMAC_ATX_SUB_MAX; i++ )
     {
         volatile uint32_t * r = pxRq( io, i );
 
         k = i & io->rmask;
-        if( a->st[ k ] == AS_PEND && a->tries[ k ] && ( r[ RQ_FLAGS ] & TF_AGG ) && ( ( r[ RQ_SNT ] >> 12 ) & 15u ) == tid )
+        if( a->st[ k ] == AS_PEND && a->tries[ k ] && ( r[ RQ_FLAGS ] & TF_AGG ) && ulTidOf( r ) == tid )
         {
             a->cur[ a->n++ ] = i;
         }
     }
-    a->abuf ^= 1u;
+    a->abuf = ulFreeBuf( a );
     for( w = 0; w < RQ_WORDS; w++ )
     {
         t->rq[ w ] = 0;
@@ -380,14 +560,190 @@ static uint32_t ulSendBar( WmacTxm * t, const WmacTxmIo * io, uint32_t tid )
     return 1;
 }
 
-/* pick and send the next PPDU: a BAR due, an A-MPDU of the oldest aggregatable MPDU's TID, or the oldest frame alone */
+/* the Retry bit of attempt > 0 of a frame sent from its slot, set in place, the FCS corrected (no second copy) */
+static void vRetryInPlace( WmacTxm * t, const WmacTxmIo * io, uint32_t k )
+{
+    if( t->a.tries[ k ] && !t->rq[ RQ_OFF1 ] && !t->a.patched[ k ] )
+    {
+        W32( io->win, t->rq[ RQ_OFF0 ] / 4u ) = t->rq[ RQ_W0 ] | FC_RETRY;
+        vPutFcs( io, t->rq[ RQ_OFF0 ] + t->rq[ RQ_LEN ] - 4u, t->rq[ RQ_FCS ] ^ ulWmacAtxRetryFcs( t->rq[ RQ_LEN ] ) );
+        vBarrier();
+        t->a.patched[ k ] = 1;
+    }
+}
+
+/* the session's recipient (for a BAR) and its request's CW from the MPDU q */
+static void vSesFrom( WmacTxm * t, const WmacTxmIo * io, uint32_t tid, volatile const uint32_t * q )
+{
+    WmacAtxSes * s = &t->a.ses[ tid ];
+
+    s->ra0 = W32( io->win, q[ RQ_OFF0 ] / 4u + 1u );                /* the recipient: its A1 */
+    s->ra1 = W32( io->win, q[ RQ_OFF0 ] / 4u + 2u ) & 0xFFFFu;
+    s->rq = q[ RQ_CW ];
+}
+
+/* a->cur[0..n) in flight: tries, the highest SN sent; then the PPDU in t->rq out */
+static uint32_t ulGo( WmacTxm * t, const WmacTxmIo * io, uint32_t tid )
+{
+    WmacAtx * a = &t->a;
+    uint32_t i, k;
+
+    for( i = 0; i < a->n; i++ )
+    {
+        uint32_t sn = pxRq( io, a->cur[ i ] )[ RQ_SNT ] & 0xFFFu;
+
+        k = a->cur[ i ] & io->rmask;
+        if( RQR_N0( pxRq( io, a->cur[ i ] )[ RQ_RATE ] ) && a->tries[ k ] >= RQR_N0( pxRq( io, a->cur[ i ] )[ RQ_RATE ] ) )
+        {
+            a->fallbacks++;                 /* (a try at the second rate) */
+        }
+        a->st[ k ] = AS_INFL;
+        a->tries[ k ]++;
+        if( ( ( sn - a->ses[ tid ].last_sn ) & 0xFFFu ) < 2048u )
+        {   /* the highest SN sent (modulo 4096): the WinStart behind it when nothing is pending */
+            a->ses[ tid ].last_sn = sn;
+        }
+    }
+    if( !ulSend( t, io ) )
+    {
+        for( i = 0; i < a->n; i++ )
+        {
+            vDone( a, a->cur[ i ] & io->rmask, S_DROPPED );
+        }
+        t->bad++;
+        a->kind = AK_NONE;
+        return 0;
+    }
+    return 1;
+}
+
+/* the A-MPDU request words: the first MPDU's request, the aggregation bit, the assembled PSDU at p */
+static void vAmpduRq( WmacTxm * t, const WmacTxmIo * io, uint32_t e0, uint32_t p, uint32_t len, uint32_t tid,
+                      uint32_t mcs )
+{
+    WmacAtx * a = &t->a;
+
+    vRqCopy( t, io, e0 );
+    t->rq[ RQ_FLAGS ] = ( t->rq[ RQ_FLAGS ] & ~( TF_AGG | TF_SOLO ) ) | RQF_AGGBIT | TF_NEED_ACK;
+    t->rq[ RQ_RATE ] = mcs;
+    vGainFor( t, io, mcs );
+    t->rq[ RQ_LEN ] = len;
+    t->rq[ RQ_OFF0 ] = p;
+    t->rq[ RQ_OFF1 ] = 0;
+    t->rq[ RQ_RLIM ] = 1;
+    t->att = 0;
+    t->cw = a->ses[ tid ].cw ? a->ses[ tid ].cw : ( t->rq[ RQ_CW ] & 0xFFFFu );
+    a->kind = AK_AMPDU;
+    a->solo = 0;
+    a->tid = tid;
+    a->mcs = mcs;
+    a->if_s = p;
+    a->ampdus++;
+    a->mpdus += a->n;
+}
+
+/* (ATX2) the A-MPDU of group (tid, mcs) with the prebuilt part: the group's pending MPDUs (holes) copied in front of
+ * it, its tail trimmed to the limits. 1 = sent, 0 = refused; 2 = no room in front (the part is dropped: assemble
+ * anew); 3 = the front alone fills the PPDU (the part stays for the next one) */
+static uint32_t ulSendMerged( WmacTxm * t, const WmacTxmIo * io, uint32_t e0, uint32_t tid, uint32_t mcs, uint32_t ws )
+{
+    WmacAtx * a = &t->a;
+    const WmacAtxIo * x = io->atx;
+    uint32_t i, k, total = 0, nf, P, S, lo, lim = ulLim( t, tid, mcs, 0xFFFFFFFFu ), end = 0, keep = 0, pos, j;
+
+    a->n = 0;
+    for( i = e0; i != a->scan && a->n < a->ses[ tid ].max_sub; i++ )
+    {
+        uint32_t nt;
+
+        k = i & io->rmask;
+        if( a->st[ k ] != AS_PEND || !ulMember( t, io, i, tid, mcs, ws ) )
+        {
+            continue;
+        }
+        nt = ulGrow( total, pxRq( io, i )[ RQ_LEN ] );
+        if( a->n && nt > lim )
+        {
+            break;
+        }
+        total = nt;
+        a->cur[ a->n++ ] = i;
+    }
+    nf = a->n;
+    P = nf ? ulNextPos( total ) - 32u : 0u;         /* the prebuilt part's place behind the front (octets) */
+    lo = x->asm_off[ a->pb_buf ] + WMAC_TXM_ROOM;
+    if( a->pb_buf == 1u && ulAdjacent( x ) )
+    {
+        lo = x->asm_off[ 0 ] + WMAC_TXM_ROOM;       /* (buffer 0 is free now: the front may reach into it) */
+    }
+    if( a->pb_p < lo + P )
+    {
+        vPbDrop( t, io );
+        a->pb_rebuild++;
+        a->n = 0;
+        return 2;
+    }
+    S = a->pb_p - P;
+    for( i = t->tail; i != a->scan; i++ )
+    {   /* the prebuilt MPDUs that fit behind the front (count first: nothing changes when none does) */
+        k = i & io->rmask;
+        if( a->st[ k ] == AS_PB && nf + keep < a->ses[ tid ].max_sub && P + a->pbend[ k ] <= lim )
+        {
+            keep++;
+        }
+    }
+    if( !keep )
+    {   /* (the front alone fills the PPDU: the part stays for the next one) */
+        a->n = 0;
+        return 3;
+    }
+    for( i = t->tail; i != a->scan; i++ )
+    {
+        k = i & io->rmask;
+        if( a->st[ k ] != AS_PB )
+        {
+            continue;
+        }
+        if( a->n < nf + keep )
+        {
+            a->cur[ a->n++ ] = i;
+            end = a->pbend[ k ];
+        }
+        else
+        {
+            a->st[ k ] = AS_NEW;                    /* (trimmed: the next prebuild takes it again) */
+        }
+    }
+    pos = 0;
+    for( j = 0; j < nf; j++ )
+    {
+        pos = ulPutSub( t, io, S, pos, a->cur[ j ], 0 );
+    }
+    if( nf )
+    {   /* nulls up to the prebuilt part's first delimiter, and that delimiter again (the last copy's rounding may
+         * have reached it) */
+        vNulls( io, S, pos, P + 28u );
+        W32( io->win, ( S + P + 28u ) / 4u ) = ulWmacAtxDelim( pxRq( io, a->cur[ nf ] )[ RQ_LEN ] );
+    }
+    vTail( io, S, P + end );
+    a->pb_ppdus++;
+    a->pb_mpdus += keep;
+    a->pb_front += nf;
+    a->abuf = a->pb_buf;
+    a->pb_n = 0;
+    a->pb_tot = 0;
+    vAmpduRq( t, io, a->cur[ 0 ], S, P + end, tid, mcs );
+    return ulGo( t, io, tid );
+}
+
+/* pick and send the next PPDU: a BAR due, an A-MPDU of the oldest aggregatable MPDU's group (with the prebuilt part
+ * when it is that group's), a probe's solo try, or the oldest frame alone */
 static uint32_t ulNext( WmacTxm * t, const WmacTxmIo * io )
 {
     WmacAtx * a = &t->a;
     const WmacAtxIo * x = io->atx;
-    uint32_t i, k, e0 = ~0u, tid, mcs, ws, total = 0, ndbps, lim;
+    uint32_t i, k, e0 = ~0u, tid, mcs, ws, total = 0, lim, p, buf;
     volatile uint32_t * q;
-    static const uint16_t nd[ 8 ] = { 26, 52, 78, 104, 156, 208, 234, 260 };
 
     for( tid = 0; tid < WMAC_ATX_TIDS; tid++ )
     {
@@ -399,7 +755,7 @@ static uint32_t ulNext( WmacTxm * t, const WmacTxmIo * io )
     for( i = t->tail; i != a->scan; i++ )
     {
         k = i & io->rmask;
-        if( a->st[ k ] == AS_NEW || a->st[ k ] == AS_PEND )
+        if( a->st[ k ] == AS_NEW || a->st[ k ] == AS_PEND || a->st[ k ] == AS_PB )
         {
             e0 = i;
             break;
@@ -410,26 +766,26 @@ static uint32_t ulNext( WmacTxm * t, const WmacTxmIo * io )
         return 0;
     }
     q = pxRq( io, e0 );
-    tid = ( q[ RQ_SNT ] >> 12 ) & 15u;
+    k = e0 & io->rmask;
+    tid = ulTidOf( q );
     if( !( q[ RQ_FLAGS ] & TF_AGG ) || tid >= WMAC_ATX_TIDS || !a->ses[ tid ].on )
     {   /* alone (legacy, management, EAPOL, an HT frame outside a session): the PH3 rules; from the second
          * transmission on the Retry bit set in place and the FCS corrected (no second copy) */
-        k = e0 & io->rmask;
         vRqCopy( t, io, e0 );
-        t->rq[ RQ_FLAGS ] &= ~( TF_AGG | RQF_AGGBIT );
-        t->att = a->tries[ k ];
-        if( t->att && !t->rq[ RQ_OFF1 ] && !a->patched[ k ] )
+        t->rq[ RQ_FLAGS ] &= ~( TF_AGG | TF_SOLO | RQF_AGGBIT );
+        if( q[ RQ_FLAGS ] & TF_AGG )
         {
-            W32( io->win, t->rq[ RQ_OFF0 ] / 4u ) = t->rq[ RQ_W0 ] | FC_RETRY;
-            vPutFcs( io, t->rq[ RQ_OFF0 ] + t->rq[ RQ_LEN ] - 4u, t->rq[ RQ_FCS ] ^ ulWmacAtxRetryFcs( t->rq[ RQ_LEN ] ) );
-            vBarrier();
-            a->patched[ k ] = 1;
+            t->rq[ RQ_RATE ] = ulEff( q, a->tries[ k ] );
+            vGainFor( t, io, t->rq[ RQ_RATE ] );
         }
+        t->att = a->tries[ k ];
+        vRetryInPlace( t, io, k );
         if( !t->att )
         {
             t->cw = t->rq[ RQ_CW ] & 0xFFFFu;
         }
         a->kind = AK_SINGLE;
+        a->solo = 0;
         a->n = 1;
         a->cur[ 0 ] = e0;
         a->st[ k ] = AS_INFL;
@@ -443,38 +799,52 @@ static uint32_t ulNext( WmacTxm * t, const WmacTxmIo * io )
         }
         return t->busy;
     }
-    mcs = q[ RQ_RATE ] & 7u;
+    vSesFrom( t, io, tid, q );
+    if( ulSoloTry( q, a->tries[ k ] ) )
+    {   /* (ATX2) a rate-control probe: one MPDU, no aggregation, from its slot (the Retry bit in place), at its
+         * probe rate; its answer is an ACK (or a BA) like a one-MPDU A-MPDU's */
+        vRqCopy( t, io, e0 );
+        t->rq[ RQ_FLAGS ] = ( t->rq[ RQ_FLAGS ] & ~( TF_AGG | TF_SOLO | RQF_AGGBIT ) ) | TF_NEED_ACK;
+        t->rq[ RQ_RATE ] = ulEff( q, a->tries[ k ] );
+        vGainFor( t, io, t->rq[ RQ_RATE ] );
+        t->rq[ RQ_RLIM ] = 1;
+        t->att = 0;
+        vRetryInPlace( t, io, k );
+        t->cw = a->ses[ tid ].cw ? a->ses[ tid ].cw : ( t->rq[ RQ_CW ] & 0xFFFFu );
+        a->kind = AK_AMPDU;
+        a->solo = 1;
+        a->tid = tid;
+        a->mcs = t->rq[ RQ_RATE ];
+        a->n = 1;
+        a->cur[ 0 ] = e0;
+        a->solos++;
+        return ulGo( t, io, tid );
+    }
+    mcs = ulEff( q, a->tries[ k ] );
     ws = ulWs( t, io, tid );
-    ndbps = nd[ mcs ];
-    lim = ( WMAC_ATX_NSYM_MAX * ndbps - 22u ) / 8u;     /* the PPDU time */
-    if( a->ses[ tid ].max_len && a->ses[ tid ].max_len < lim )
+    if( a->pb_n && a->pb_tid == tid && a->pb_mcs == mcs )
     {
-        lim = a->ses[ tid ].max_len;
+        uint32_t r = ulSendMerged( t, io, e0, tid, mcs, ws );
+
+        if( r < 2u )
+        {
+            return r;
+        }
     }
-    if( x->asm_size - WMAC_TXM_ROOM - 4u * 9u - 64u < lim )
-    {
-        lim = x->asm_size - WMAC_TXM_ROOM - 4u * 9u - 64u;  /* (the copies' 32-octet rounding behind the end) */
-    }
-    a->kind = AK_AMPDU;
-    a->tid = tid;
-    a->mcs = mcs;
+    buf = ulFreeBuf( a );
+    p = x->asm_off[ buf ] + WMAC_TXM_ROOM;
+    lim = ulLim( t, tid, mcs, ulRoom( x ) );
     a->n = 0;
-    a->ses[ tid ].ra0 = W32( io->win, q[ RQ_OFF0 ] / 4u + 1u );                /* the recipient: its A1 (for a BAR) */
-    a->ses[ tid ].ra1 = W32( io->win, q[ RQ_OFF0 ] / 4u + 2u ) & 0xFFFFu;
-    a->ses[ tid ].rq = q[ RQ_CW ];
     for( i = e0; i != a->scan && a->n < a->ses[ tid ].max_sub; i++ )
     {
-        volatile uint32_t * r = pxRq( io, i );
         uint32_t nt;
 
         k = i & io->rmask;
-        if( ( a->st[ k ] != AS_NEW && a->st[ k ] != AS_PEND ) || !( r[ RQ_FLAGS ] & TF_AGG ) ||
-            ( ( r[ RQ_SNT ] >> 12 ) & 15u ) != tid || ( r[ RQ_RATE ] & 7u ) != mcs ||
-            ( ( ( r[ RQ_SNT ] & 0xFFFu ) - ws ) & 0xFFFu ) >= a->ses[ tid ].buf )
+        if( ( a->st[ k ] != AS_NEW && a->st[ k ] != AS_PEND ) || !ulMember( t, io, i, tid, mcs, ws ) )
         {
             continue;
         }
-        nt = ulGrow( total, r[ RQ_LEN ] );
+        nt = ulGrow( total, pxRq( io, i )[ RQ_LEN ] );
         if( a->n && nt > lim )
         {
             break;
@@ -482,42 +852,92 @@ static uint32_t ulNext( WmacTxm * t, const WmacTxmIo * io )
         total = nt;
         a->cur[ a->n++ ] = i;
     }
-    vRqCopy( t, io, e0 );
-    a->abuf ^= 1u;
-    t->rq[ RQ_LEN ] = ulAssemble( t, io );
-    t->rq[ RQ_FLAGS ] = ( t->rq[ RQ_FLAGS ] & ~TF_AGG ) | RQF_AGGBIT | TF_NEED_ACK;
-    t->rq[ RQ_OFF0 ] = x->asm_off[ a->abuf ] + WMAC_TXM_ROOM;
-    t->rq[ RQ_OFF1 ] = 0;
-    t->rq[ RQ_RLIM ] = 1;
-    t->att = 0;
-    t->cw = a->ses[ tid ].cw ? a->ses[ tid ].cw : ( t->rq[ RQ_CW ] & 0xFFFFu );
-    for( i = 0; i < a->n; i++ )
+    if( !a->n )
     {
-        k = a->cur[ i ] & io->rmask;
-        a->st[ k ] = AS_INFL;
-        a->tries[ k ]++;
-        {   /* the highest SN sent (modulo 4096): the WinStart behind it when nothing is pending */
-            uint32_t sn = pxRq( io, a->cur[ i ] )[ RQ_SNT ] & 0xFFFu;
-
-            if( ( ( sn - a->ses[ tid ].last_sn ) & 0xFFFu ) < 2048u )
-            {
-                a->ses[ tid ].last_sn = sn;
-            }
-        }
-    }
-    a->ampdus++;
-    a->mpdus += a->n;
-    if( !ulSend( t, io ) )
-    {
-        for( i = 0; i < a->n; i++ )
-        {
-            vDone( a, a->cur[ i ] & io->rmask, S_DROPPED );
-        }
-        t->bad++;
-        a->kind = AK_NONE;
         return 0;
     }
-    return 1;
+    a->abuf = buf;
+    total = ulAssemble( t, io, p );
+    vAmpduRq( t, io, a->cur[ 0 ], p, total, tid, mcs );
+    return ulGo( t, io, tid );
+}
+
+/* (ATX2) prebuild: the next A-MPDU's new MPDUs into the free assembly buffer while a PPDU is on air (the TX task calls
+ * it right after the kick and on every wake while the PPDU is out); between two MPDU copies it stops as soon as the
+ * VSPA's answer is there; at most max MPDUs per call (the TX task yields between them). -> MPDUs added */
+uint32_t ulWmacAtxPre( WmacTxm * t, const WmacTxmIo * io, uint32_t max )
+{
+    WmacAtx * a = &t->a;
+    const WmacAtxIo * x = io->atx;
+    volatile const uint32_t * sb = io->win + WMAC_SB_WIN_OFF / 4u;
+    uint32_t i, k, n = 0, ws, tid;
+    volatile uint32_t * q;
+
+    if( !x || !t->busy || a->wait || !a->scan || t->sth != sb[ SB_ST_HEAD ] )
+    {
+        return 0;
+    }
+    if( !a->pb_n )
+    {   /* a new part: the group of the oldest new aggregatable MPDU */
+        uint32_t hi, room, lim, rsv = 0;
+
+        for( i = t->tail; i != a->scan; i++ )
+        {
+            q = pxRq( io, i );
+            tid = ulTidOf( q );
+            if( a->st[ i & io->rmask ] == AS_NEW && ( q[ RQ_FLAGS ] & TF_AGG ) && tid < WMAC_ATX_TIDS &&
+                a->ses[ tid ].on && !ulSoloTry( q, 0 ) )
+            {
+                break;
+            }
+        }
+        if( i == a->scan )
+        {
+            return 0;
+        }
+        a->pb_tid = tid;
+        a->pb_mcs = ulEff( q, 0 );
+        a->pb_buf = a->abuf ^ 1u;
+        hi = x->asm_off[ a->pb_buf ] + x->asm_size;
+        if( a->pb_buf == 0 && ulAdjacent( x ) && a->if_s < x->asm_off[ 1 ] && a->if_s >= x->asm_off[ 0 ] )
+        {
+            hi = a->if_s - WMAC_TXM_ROOM;   /* (the PPDU on air begins in buffer 0's tail: its front part) */
+        }
+        if( hi < x->asm_off[ a->pb_buf ] + WMAC_TXM_ROOM + 4u * 9u + 64u + 64u )
+        {
+            return 0;
+        }
+        room = hi - x->asm_off[ a->pb_buf ] - WMAC_TXM_ROOM - 4u * 9u - 64u;
+        lim = ulLim( t, tid, a->pb_mcs, room );
+        if( !( a->pb_buf == 1u && ulAdjacent( x ) ) )
+        {
+            rsv = ( room - lim ) & ~31u;    /* (room the limit leaves: in front, for holes) */
+        }
+        a->pb_p = x->asm_off[ a->pb_buf ] + WMAC_TXM_ROOM + rsv;
+        a->pb_lim = lim;
+        a->pb_tot = 0;
+    }
+    ws = ulWs( t, io, a->pb_tid );
+    for( i = t->tail; i != a->scan && a->pb_n < a->ses[ a->pb_tid ].max_sub && n < max; i++ )
+    {
+        k = i & io->rmask;
+        q = pxRq( io, i );
+        if( a->st[ k ] != AS_NEW || !ulMember( t, io, i, a->pb_tid, a->pb_mcs, ws ) )
+        {
+            continue;
+        }
+        if( sb[ SB_ST_HEAD ] != t->sth || ulGrow( a->pb_tot, q[ RQ_LEN ] ) > a->pb_lim )
+        {
+            break;                          /* the answer is there / the part is full */
+        }
+        a->pb_tot = ulPutSub( t, io, a->pb_p, a->pb_tot, i, 1 );
+        a->pbend[ k ] = ( uint16_t ) a->pb_tot;
+        a->st[ k ] = AS_PB;
+        a->pb_n++;
+        n++;
+    }
+    vBarrier();
+    return n;
 }
 
 /* the answer of the PPDU in flight (res, the record of its answer): 1 = handled, 0 = its record is not there yet */
@@ -564,7 +984,7 @@ static uint32_t ulAnswer( WmacTxm * t, const WmacTxmIo * io, uint32_t res, uint3
             a->ba_ok++;
         }
         else if( r > 0 && ( w[ 8 ] & 0xFFu ) == 0xD4u && a->kind == AK_AMPDU && a->n == 1 )
-        {   /* an ACK for a one-MPDU A-MPDU */
+        {   /* an ACK for a one-MPDU A-MPDU (or a probe's solo MPDU) */
             have = 1;
             ssn = pxRq( io, a->cur[ 0 ] )[ RQ_SNT ] & 0xFFFu;
             lo = 1;
@@ -597,19 +1017,36 @@ static uint32_t ulAnswer( WmacTxm * t, const WmacTxmIo * io, uint32_t res, uint3
         vApplyBa( t, io, a->tid, ssn, lo, hi, have );
         return 1;
     }
-    /* the A-MPDU */
+    /* the A-MPDU (or a probe's solo MPDU) */
     if( !have )
     {
+        uint32_t cwmax = pxRq( io, a->cur[ 0 ] )[ RQ_CW ] >> 16;
+
+        a->ses[ a->tid ].cw = 2u * ( a->ses[ a->tid ].cw ? a->ses[ a->tid ].cw : ( t->rq[ RQ_CW ] & 0xFFFFu ) ) + 1u;
+        if( a->ses[ a->tid ].cw > cwmax )
+        {
+            a->ses[ a->tid ].cw = cwmax;
+        }
+        if( a->solo )
+        {   /* (ATX2) a probe not acked: its next try (the fallback rate: an A-MPDU member) tells; no BAR */
+            vApplyBa( t, io, a->tid, 0, 0, 0, 0 );
+            return 1;
+        }
         a->ba_none++;
         a->ses[ a->tid ].bar = 1;           /* no Block Ack: ask with a BlockAckReq first */
-        a->ses[ a->tid ].cw = 2u * ( a->ses[ a->tid ].cw ? a->ses[ a->tid ].cw : ( t->rq[ RQ_CW ] & 0xFFFFu ) ) + 1u;
-        if( a->ses[ a->tid ].cw > ( t->rq[ RQ_CW ] >> 16 ) )
-        {
-            a->ses[ a->tid ].cw = t->rq[ RQ_CW ] >> 16;
-        }
         for( j = 0; j < a->n; j++ )
         {
-            a->st[ a->cur[ j ] & io->rmask ] = AS_PEND;
+            uint32_t i = a->cur[ j ];
+            volatile uint32_t * q = pxRq( io, i );
+            uint32_t m;
+
+            k = i & io->rmask;
+            a->st[ k ] = AS_PEND;
+            m = ulEff( q, a->tries[ k ] - 1u );
+            if( !ulSoloTry( q, a->tries[ k ] - 1u ) && a->acc_len[ m ] < 0xFFFFu )
+            {
+                a->acc_len[ m ]++;          /* (sent; a BAR's BA may still ack it) */
+            }
         }
         return 1;
     }
@@ -627,6 +1064,7 @@ void vWmacAtxReset( WmacTxm * t, const WmacTxmIo * io )
     io->win[ WMAC_TXC_WIN_OFF / 4u + TXC_LEFT ] = 0;    /* (the restarted image must not refill from a stale stream) */
     vBarrier();
     t->sth = 0;
+    vPbDrop( t, io );
     if( t->busy )
     {   /* the PPDU in work goes out again after the start */
         for( j = 0; j < a->n; j++ )
@@ -676,6 +1114,8 @@ uint32_t ulWmacAtxStep( WmacTxm * t, const WmacTxmIo * io, uint32_t host_head )
 
         a->tries[ k ] = 0;
         a->car[ k ] = 0;
+        a->plen[ k ] = 0;
+        a->pack[ k ] = 0;
         a->patched[ k ] = 0;
         if( q[ RQ_MAGIC ] != RQ_MAGIC_V || q[ RQ_RLIM ] == 0 || q[ RQ_LEN ] > WMAC_TXM_PSDU_MAX || q[ RQ_LEN ] < 6u ||
             ( q[ RQ_OFF0 ] & 31u ) || q[ RQ_OFF0 ] < WMAC_TXM_ROOM ||
