@@ -117,19 +117,33 @@ static int iMb1( uint32_t msb, uint32_t lsb, uint32_t tmo, uint32_t * lat )
 
 static uint32_t ulPark( void )
 {
-    uint32_t lat = 0;
+    uint32_t lat = 0, k;
 
-    LDS[ LS_STATUS0 ] = IN_32( &VR->vspa_status );
-    if( iMb1( PARK_MSB, 0, LDD[ LD_PARK_CYC ] ? LDD[ LD_PARK_CYC ] : 3200000u, &lat ) )
+    if( ulParked )
     {
-        LDS[ LS_W_PARK ]++;
-        return 1;
+        return 0;   /* parked by us already: another word would wake it at _start (la9310-wifi W26_LD_BOARD) */
     }
-    LDS[ LS_PARK_CYC ] = lat;
-    LDS[ LS_PARK_MSB ] = ulWmacMb1Msb;
-    LDS[ LS_PARK_LSB ] = ulWmacMb1Lsb;
-    if( ulWmacMb1Msb != 0 || ulWmacMb1Lsb != 1 )
+    LDS[ LS_STATUS0 ] = IN_32( &VR->vspa_status );
+    for( k = 0; ; k++ )
     {
+        if( iMb1( PARK_MSB, 0, LDD[ LD_PARK_CYC ] ? LDD[ LD_PARK_CYC ] : 3200000u, &lat ) )
+        {
+            LDS[ LS_W_PARK ]++;
+            return 1;
+        }
+        LDS[ LS_PARK_CYC ] = lat;
+        LDS[ LS_PARK_MSB ] = ulWmacMb1Msb;
+        LDS[ LS_PARK_LSB ] = ulWmacMb1Lsb;
+        if( ulWmacMb1Msb == 0 && ulWmacMb1Lsb == 1 )
+        {
+            break;
+        }
+        /* (tag, 1) is the boot answer of a park-only image: the core had been parked by someone else (a host
+           DONE_SWRESET, la9310shiva) and our word woke it at _start. It runs (or holds) now: the next word parks it. */
+        if( k == 0 && ulWmacMb1Msb == LDD[ LD_TAG ] && ulWmacMb1Lsb == 1 )
+        {
+            continue;
+        }
         LDS[ LS_W_PARK ]++;
         return 2;   /* not the park answer: the core runs on */
     }
@@ -508,15 +522,24 @@ static uint32_t ulCycle( void )
     return bad ? 1 : 0;
 }
 
-/* supervisor: the status block's nw must move; a stall of a2 ticks -> one restart (counted) */
+/* supervisor: the status block's nw must move; a stall of a2 ticks -> one restart (counted).
+ * Test hook (la9310-wifi docs/W27_ST2_BOARD.md): a3 != 0 parks the core from the M4 every a3 ticks, at most a4 times
+ * (a forced stall without a host mailbox word); a5 := the parks done. */
 static uint32_t ulSup( void )
 {
     TickType_t t0 = xTaskGetTickCount();
     uint32_t ticks = CMD[ 1 ], stall = CMD[ 2 ] ? CMD[ 2 ] : 13u, last = ulNw(), still = 0, nw, e[ 7 ];
+    uint32_t iper = CMD[ 3 ], in = CMD[ 4 ], ij = 0;
 
+    CMD[ 5 ] = 0;
     while( ( xTaskGetTickCount() - t0 ) < ticks )
     {
         vTaskDelay( 1 );
+        if( iper && ij < in && ( xTaskGetTickCount() - t0 ) >= iper * ( ij + 1u ) )
+        {
+            ij++;
+            CMD[ 5 ] = ij | ( ulPark() << 16 );
+        }
         nw = ulNw();
         LDS[ LS_SUP_POLLS ]++;
         if( nw != last )
