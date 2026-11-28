@@ -59,16 +59,23 @@ enum {
     TM_SMASK,           /* host: entries - 1 */
     TM_SEED,            /* host: the responses' OFDM scrambler seed (the stage block's word 0) */
     TM_KICKS, TM_STALE, TM_STEPS, TM_GEN_SEEN, TM_STAGED,
+    TM_NEXT,            /* M4: the request index the host posts next = tail + the request in work (one word: a
+                         * re-attaching host aligns TM_HEAD to it, la9310-wifi docs/PH3_HOST.md 4.3) */
+    TM_CAPS,            /* M4: TMC_* (what this M4 publishes; 0 = an M4 older than TM_NEXT) */
+    TM_RESTARTS,        /* M4: station restarts seen by the TX manager (the wake sequence) */
     TM_WORDS = 128
 };
 #define TMF_NOKICK          1u      /* host emulation of the VSPA side (WM_TXSTEP tests): no kick */
 #define TMF_RUN             2u      /* the TX task serves the ring */
 #define TMF_AMPDU           4u      /* the station image has the Block Ack (STA_AMPDU=1): its blocks too */
 #define TM_MAGIC_V          0x4D54344Du
+#define TMC_NEXT            1u      /* TM_NEXT is published */
 
 static WmacTxm T;
 static WmacTxmIo IO;
-static volatile uint32_t ulTxRun, ulTxSbSeen;
+static WmacTxmWake xWake;
+static volatile uint32_t ulTxRun, ulTxRst;
+static TaskHandle_t xTxTask;
 
 static void vKick( void )   /* HOST_VCPU_FLAGS1 bit 0: the next segment refreshes config + TXC (WSP_M4KICK) */
 {
@@ -93,6 +100,8 @@ static void vPublish( void )
     TXM[ TM_STAT_HEAD ] = T.stat_head;
     TXM[ TM_KICKS ] = T.kicks;
     TXM[ TM_STALE ] = T.stale;
+    TXM[ TM_NEXT ] = ulWmacTxmNext( &T );
+    TXM[ TM_RESTARTS ] = ulTxRst;
 }
 
 /* the host's configuration (TM_GEN moved): io, the stage block's M4 part */
@@ -146,6 +155,18 @@ void vWmacTxRestart( void )
     {
         vWmacTxmReset( &T, &IO );
     }
+    ulTxRst++;
+}
+
+/* the loader, after the wake: the TX task re-issues the attempt in work now, not on its 2-tick timeout (st_head of the
+ * restarted image may not have moved; la9310-wifi docs/PH3_HOST.md 4.1). The restart sequence in the idle hook's wake
+ * covers a notify that comes before the task waits. */
+void vWmacTxWake( void )
+{
+    if( ulTxRun && xTxTask )
+    {
+        xTaskNotifyGive( xTxTask );
+    }
 }
 
 /* ---- WM_TXT: the M4's share of the TX turnaround, under load, at the MAC task's priority ----
@@ -154,7 +175,6 @@ void vWmacTxRestart( void )
  * cycles -> kicks again. RES: 0..4 kick -> answer, 5..9 answer -> task running, 10..14 build, 15..19 answer -> next
  * kick ready (= the M4's turnaround), 20 timeouts, 21 answers with an unexpected word, 24..31 histogram of the
  * turnaround, 32..39 histogram of kick -> answer, 40 last answer msb, 41 lsb */
-static TaskHandle_t xTxTask;
 static volatile uint32_t ulTxWait, ulTxAnsCyc;
 static volatile uint32_t ulTxCmdDone, ulTxCmdRes;
 
@@ -356,13 +376,12 @@ void vWmacTxIdle( uint32_t now )
     volatile uint32_t * p = pSbl;
     uint32_t v;
 
-    /* the TX manager's wake: a new request or a new answer in the status block (st_head) */
+    /* the TX manager's wake: a new answer in the status block (st_head), a new request, a new host generation or a
+     * station restart; one compare each (wmac_txm.c ulWmacTxmWake: no input can cancel another) */
     if( ulTxRun && IO.win && xTxTask )
     {
-        v = IO.win[ WMAC_SB_WIN_OFF / 4u + SB_ST_HEAD ] ^ TXM[ TM_HEAD ] ^ TXM[ TM_GEN ];
-        if( v != ulTxSbSeen )
+        if( ulWmacTxmWake( &xWake, IO.win[ WMAC_SB_WIN_OFF / 4u + SB_ST_HEAD ], TXM[ TM_HEAD ], TXM[ TM_GEN ], ulTxRst ) )
         {
-            ulTxSbSeen = v;
             xTaskNotifyGive( xTxTask );
         }
     }
@@ -489,6 +508,7 @@ void vWmacTxInit( void )
         TXM[ i ] = 0;
     }
     vWmacTxmInit( &T, 0xACE1u );
+    TXM[ TM_CAPS ] = TMC_NEXT;
     if( xTaskCreate( vTxTask, "wmtx", configMINIMAL_STACK_SIZE * 2, NULL, WMAC_TX_PRIORITY, &xTxTask ) != pdPASS )
     {
         xTxTask = 0;

@@ -174,7 +174,9 @@ uint32_t ulWmacTxmStep( WmacTxm * t, const WmacTxmIo * io, uint32_t host_head )
             vFinish( t, io, res, sb[ SB_TXLVL ], sb[ SB_NW ] );
         }
     }
-    while( !t->busy && io->ring && host_head != t->tail )
+    /* signed: a host head BEHIND the tail (a re-attach that read a stale index) is "nothing posted", never a lap of
+     * stale entries */
+    while( !t->busy && io->ring && ( int32_t ) ( host_head - t->tail ) > 0 )
     {
         volatile uint32_t * q = io->ring + RQ_WORDS * ( t->tail & io->rmask );
 
@@ -234,4 +236,15 @@ uint32_t ulWmacTxmStage( volatile uint32_t * stg, uint32_t seed7, uint32_t ampdu
     }
     vBarrier();
     return n;
+}
+
+uint32_t ulWmacTxmWake( WmacTxmWake * w, uint32_t sth, uint32_t head, uint32_t gen, uint32_t rst )
+{
+    uint32_t r = ( sth != w->v[ 0 ] ) | ( head != w->v[ 1 ] ) | ( gen != w->v[ 2 ] ) | ( rst != w->v[ 3 ] );
+
+    w->v[ 0 ] = sth;
+    w->v[ 1 ] = head;
+    w->v[ 2 ] = gen;
+    w->v[ 3 ] = rst;
+    return r;
 }

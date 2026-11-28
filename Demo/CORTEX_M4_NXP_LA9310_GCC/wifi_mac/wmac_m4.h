@@ -140,6 +140,7 @@ void vWmacTxInit( void );
 void vWmacTxMbox1Isr( uint32_t msb, uint32_t lsb, uint32_t now );
 void vWmacTxIdle( uint32_t now );
 void vWmacTxRestart( void );            /* the loader, before every wake of a station: TXC SEQ 0 (wmac_txm.h) */
+void vWmacTxWake( void );               /* the loader, after the wake: the TX task re-issues the attempt in work */
 
 /* ---- RX MAC path (wmac_rx.c, la9310-wifi docs/M4_RX_PATH.md) ---- */
 #define WMAC_RXC_OFF        0x300u      /* host -> M4 RX configuration, 32 words (0x20001300) */

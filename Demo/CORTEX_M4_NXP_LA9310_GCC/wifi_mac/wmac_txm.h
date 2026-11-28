@@ -101,4 +101,22 @@ uint32_t ulWmacTxmStep( WmacTxm * t, const WmacTxmIo * io, uint32_t host_head );
 uint32_t ulWmacTxmBuild( WmacTxm * t, const WmacTxmIo * io );
 uint32_t ulWmacTxmStage( volatile uint32_t * stg, uint32_t seed7, uint32_t ampdu );
 
+/* the request index the host posts next: requests taken + the one in work. One word, so a host that re-attaches while
+ * a request is in work (ctl reinit, reload) aligns its head behind that request instead of onto it (la9310-wifi
+ * docs/PH3_HOST.md 4.3). It does not move when the request in work finishes (tail + 1, busy 0), only when the M4 takes
+ * a new one, so a host that reads it with TX quiet on its side reads a stable value. */
+static inline uint32_t ulWmacTxmNext( const WmacTxm * t )
+{
+    return t->tail + t->busy;
+}
+
+/* the TX task's wake from the idle hook (la9310-wifi docs/PH3_HOST.md 4.1, 4.2): one compare per input (st_head, the
+ * host's head, its generation, the restart sequence), so two inputs that change in the same idle interval cannot
+ * cancel (the old XOR word could) and a restart wakes the task even when st_head did not move. 1 = wake */
+typedef struct
+{
+    uint32_t v[ 4 ];
+} WmacTxmWake;
+uint32_t ulWmacTxmWake( WmacTxmWake * w, uint32_t sth, uint32_t head, uint32_t gen, uint32_t rst );
+
 #endif

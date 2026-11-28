@@ -21,3 +21,6 @@ uint32_t h_step( uint32_t head ) { return ulWmacTxmStep( &T, &IO, head ); }
 uint32_t h_stage( uint32_t off, uint32_t seed, uint32_t ampdu ) { return ulWmacTxmStage( win + off / 4u, seed, ampdu ); }
 uint32_t h_ofdm( uint32_t r, uint32_t n, uint32_t s, uint32_t * b ) { return ulWtpOfdm( r, n, s, b ); }
 uint32_t h_dsss( uint32_t r, uint32_t sh, uint32_t n, uint32_t * b, uint32_t * p ) { return ulWtpDsss( r, sh, n, b, p ); }
+uint32_t h_next( void ) { return ulWmacTxmNext( &T ); }
+static WmacTxmWake W;
+uint32_t h_wake( uint32_t sth, uint32_t head, uint32_t gen, uint32_t rst ) { return ulWmacTxmWake( &W, sth, head, gen, rst ); }

@@ -442,6 +442,7 @@ static uint32_t ulRestart( uint32_t flags, uint32_t * e )
         r |= LR_WAKE;
     }
     e[ 1 ] = lat;
+    vWmacTxWake();      /* (la9310-wifi docs/PH3_HOST.md 4.1) re-issue now, not on the TX task's 2-tick timeout */
     if( LDS[ LS_PARKED ] == 0 && ( r & LR_WAKE ) )
     {
         e[ 2 ] = ulCheck( tw, nw0 );

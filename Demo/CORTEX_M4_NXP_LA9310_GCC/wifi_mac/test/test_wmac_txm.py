@@ -39,7 +39,7 @@ def h():
     L = C.CDLL(so)
     for f in ("h_ring", "h_win", "h_stat", "h_t"):
         getattr(L, f).restype = C.POINTER(C.c_uint32)
-    for f in ("h_step", "h_stage", "h_ofdm", "h_dsss", "h_t_words"):
+    for f in ("h_step", "h_stage", "h_ofdm", "h_dsss", "h_t_words", "h_next", "h_wake"):
         getattr(L, f).restype = C.c_uint32
     L.h_init(0xACE1)
     for f in ("h_ring", "h_win", "h_stat"):
@@ -203,3 +203,58 @@ def test_stage_blocks(h):
             assert [w[o + k] for k in range(7)] == list(blk)[:7], (ln, code)
             o += 7
     assert h.h_stage(0x400, 0x5D, 0) == 27
+
+
+def test_restart_with_st_head_unmoved_reissues_on_the_first_step(h):
+    """PH3_HOST 4.1: the restarted image's st_head is 0 and was 0 -- the re-issue does not wait for an answer or a
+    timeout: the first step after the reset builds it (the loader notifies the TX task after the wake)."""
+    post(h, 0, TF_NEED_ACK, 0xB, 60)
+    w = h.h_win()
+    assert h.h_step(1) == 1 and w[SB + 1] == 0
+    s1 = w[TXC + SEQ]
+    h.h_reset()
+    assert h.h_step(1) == 1 and w[TXC + SEQ] == s1 + 1 and t(h, T_REISSUE) == 0
+
+
+def test_wake_compares_each_input_so_nothing_cancels(h):
+    """PH3_HOST 4.2: the old wake word st_head ^ TM_HEAD ^ TM_GEN stays equal when st_head and TM_HEAD both go
+    0 -> 1 in one idle interval; the per-input compare wakes. A restart (sequence + 1) wakes with nothing else moved."""
+    old = lambda sth, head, gen: sth ^ head ^ gen
+    assert old(0, 0, 1) == old(1, 1, 1)                    # the case that cancelled
+    assert h.h_wake(0, 0, 1, 0) == 1                       # (first look)
+    assert h.h_wake(0, 0, 1, 0) == 0                       # nothing moved: no wake
+    assert h.h_wake(1, 1, 1, 0) == 1                       # st_head and the host's head together
+    assert h.h_wake(1, 1, 1, 0) == 0
+    assert h.h_wake(2, 2, 2, 0) == 1                       # all three at once
+    assert h.h_wake(2, 2, 2, 1) == 1                       # a restart alone
+    assert h.h_wake(2, 2, 2, 1) == 0
+
+
+def test_next_index_lets_a_reattached_host_post_without_a_skip(h):
+    """PH3_HOST 4.3: a host that re-attaches while request 0 is in work aligns its head to TM_NEXT (= tail + busy = 1),
+    posts its first new request at index 1; the M4 finishes request 0, then takes request 1 (none skipped). TM_NEXT
+    does not move when the request in work finishes."""
+    post(h, 0, TF_NEED_ACK, 0xB, 60, cookie=0xA0)
+    v = Vspa(h)
+    assert h.h_step(1) == 1 and t(h, T_BUSY) == 1 and t(h, T_TAIL) == 0
+    assert h.h_next() == 1                                 # TM_TAIL alone (0) would put the new request onto index 0
+    head = h.h_next()                                      # the re-attached host: TM_HEAD := TM_NEXT
+    post(h, 1, TF_NEED_ACK, 0xB, 80, cookie=0xA0)         # its first request: index 1, cookie 0xA1
+    head += 1
+    w = h.h_win()
+    v.taken = w[TXC + SEQ]
+    w[SB + 12] = ACK | (v.taken << 8)                      # the old request's answer
+    w[SB + 1] += 1
+    assert h.h_step(head) == 1                             # finishes 0, takes 1 in the same step
+    assert t(h, T_TAIL) == 1 and t(h, T_BUSY) == 1 and h.h_next() == 2 and t(h, T_BAD) == 0
+    v.run([ACK], head)
+    s = h.h_stat()
+    assert [s[0], s[4]] == [0xA0, 0xA1] and t(h, T_TAIL) == 2 and h.h_next() == 2
+
+
+def test_host_head_behind_the_tail_takes_nothing(h):
+    """a re-attach that read a stale index (head = tail - 1): no lap of stale ring entries (signed compare)"""
+    post(h, 0, TF_NEED_ACK, 0xB, 60)
+    Vspa(h).run([ACK], 1)
+    assert t(h, T_TAIL) == 1
+    assert h.h_step(0) == 0 and t(h, T_TAIL) == 1 and t(h, T_BAD) == 0 and t(h, T_DROPPED) == 0
