@@ -27,9 +27,9 @@ uint32_t ulWmacTxmBuild( WmacTxm * t, const WmacTxmIo * io )
 {
     volatile uint32_t * c = io->win + WMAC_TXC_WIN_OFF / 4u;
     const uint32_t * rq = t->rq;
-    uint32_t blk[ 8 ], plcp[ WTP_PLCP_WORDS ], n, i, fl = rq[ RQ_FLAGS ] & 7u, nb, off, slot, k;
+    uint32_t blk[ 12 ], plcp[ WTP_PLCP_WORDS ], n, i, fl = rq[ RQ_FLAGS ] & 7u, nb, off, slot, k;
 
-    for( i = 0; i < 8; i++ )
+    for( i = 0; i < 12; i++ )
     {
         blk[ i ] = 0;
     }
@@ -38,7 +38,13 @@ uint32_t ulWmacTxmBuild( WmacTxm * t, const WmacTxmIo * io )
     {
         return 1;
     }
-    if( fl & TF_DSSS )
+    if( rq[ RQ_FLAGS ] & TF_HT )
+    {   /* HT-mixed (docs/HT_TX.md): the HT block, OFDM job and slot; the VSPA's flags stay OFDM */
+        n = ( fl & TF_DSSS ) ? 0u : ulWtpHt( rq[ RQ_RATE ], rq[ RQ_LEN ], rq[ RQ_SEED ], ( rq[ RQ_FLAGS ] >> 9 ) & 1u, blk );
+        nb = ( WMAC_TXM_ROOM + rq[ RQ_LEN ] + 4u * 9u + 7u ) & ~7u;
+        slot = io->slot_ofdm ? io->slot_ofdm : 180u;
+    }
+    else if( fl & TF_DSSS )
     {
         n = ulWtpDsss( rq[ RQ_RATE ], ( rq[ RQ_FLAGS ] >> 8 ) & 1u, rq[ RQ_LEN ], blk, plcp );
         nb = ( WMAC_TXM_ROOM + rq[ RQ_LEN ] + 7u ) & ~7u;
@@ -71,9 +77,9 @@ uint32_t ulWmacTxmBuild( WmacTxm * t, const WmacTxmIo * io )
     {
         c[ TXC_GAIN + i ] = ( fl & TF_DSSS ) ? 0u : rq[ RQ_GAIN + i ];
     }
-    for( i = 0; i < 7; i++ )
+    for( i = 0; i < WTP_HT_WORDS; i++ )
     {
-        c[ TXC_PAR + i ] = blk[ i ];
+        c[ TXC_PAR + i ] = blk[ i ];        /* (OFDM / DSSS: words 7..10 zero) */
     }
     vBarrier();
     t->seq = ( t->seq + 1u ) & 0xFFFFFFu;           /* (the answer carries 24 bits of it) */
