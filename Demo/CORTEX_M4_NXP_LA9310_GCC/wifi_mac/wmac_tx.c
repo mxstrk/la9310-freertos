@@ -1,18 +1,18 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 /*
- * la9310-wifi: the M4 TX manager (draft) and its measurements (la9310-wifi docs/M4_LOADER.md 5-6, VSPA_2KB_PLAN.md 7
- * "TX manager (M5)", owner decisions 1 and 2 of 2026-11-27).
+ * la9310-wifi: the M4 TX manager (la9310-wifi docs/PH3.md = VSPA_2KB_PLAN.md phase 3, docs/M4_LOADER.md 5-6, owner
+ * decisions 1 and 2 of 2026-11-27) and its measurements.
  *
  * Split: the M4 owns the TX queue, the backoff draw (LFSR & CW), CW doubling, the retry decision and the PHY header
- * words (wmac_txphy.c); the VSPA keeps CCA, the slot countdown, the PHY, ACK / CTS and the ACK wait. One TX command
- * per ATTEMPT (the WMAC_M4TX draft of kernels/wifi_mac/src/wmac.sx): the M4 writes it next to the config words that the
- * VSPA refreshes every 16 segments (102 us) and kicks the refresh with mailbox-1 opcode 0x4B (WMAC_M4KICK draft); the
- * VSPA answers the attempt in its status block (word 12 = result | SEQ << 8, word 15 = level, st_head + 1).
+ * words (wmac_txphy.c) of own frames and of the station's responses (ACK / CTS / BA: the stage block's M4 part); the
+ * VSPA keeps CCA, DIFS, the slot countdown, the PHY, ACK / CTS / BA and the ACK wait. One TX command per ATTEMPT behind
+ * the config words in the window (wmac_txm.h); the kick is HOST_VCPU_FLAGS1 bit 0 (the one-shot station parks on any
+ * mailbox word); the VSPA answers each attempt in its status block (word 12 = result | SEQ << 8, word 15 = level,
+ * st_head + 1). The core is wmac_txm.c (host-tested, test/test_wmac_txm.py); here: the TXM block, the TX task woken
+ * from the idle hook on a status-block or request change (never per tick: the ping-latency suspicion of M4_LOADER 6),
+ * the restart hook, WM_TXSTEP single steps, and the measurements WM_TXT / WM_TXSELF / WM_SBLAT.
  *
- * The VSPA side of this interface exists only as linked drafts (r2k_merge); today's image answers 0x4B with (0, 0).
- * So the TX manager below is compiled, unit-tested on the host (tools/m4ld/test_txphy.py) and driven by WM_TXT with
- * today's image only as far as the mailbox round trip goes: WM_TXT measures the M4's share of the TX turnaround
- * under load (VSPA answer -> ISR -> MAC task -> next attempt built -> kick).
+ * Needs a station image built with make M4TX=1 (tag 0x57530023 / 0x57530223). With any other image TMF_RUN stays clear.
  */
 #ifdef LA9310_WIFI_MAC
 
@@ -26,207 +26,125 @@
 #include "../drivers/avi/la9310_avi_ds.h"
 #include "wmac_m4.h"
 #include "wmac_txphy.h"
+#include "wmac_txm.h"
 
 #define CMD                 ( ( volatile uint32_t * ) ( WMAC_TCMU_BASE + WMAC_CMD_OFF ) )
 #define RES                 ( ( volatile uint32_t * ) ( WMAC_TCMU_BASE + WMAC_RES_OFF ) )
 #define TXM                 ( ( volatile uint32_t * ) ( WMAC_TCMU_BASE + WMAC_TXM_OFF ) )
 #define VR                  ( ( struct vspa_regs * ) VSPA_BASE_ADDR )
 
-/* ---- the TX command (TXC, 32 words; the VSPA's wmac_rq with -DWMAC_M4TX -DWTF_M4PAR) ---- */
-enum {
-    TXC_MAGIC = 0,      /* 0x51525854 "TXRQ" */
-    TXC_SEQ = 1,        /* attempt sequence (M4, free running, != 0): the VSPA takes a command once per new SEQ */
-    TXC_FLAGS = 2,      /* TF_NEED_ACK 1, TF_DSSS 2, TF_CCA 4 */
-    TXC_REM = 3,        /* backoff in samples (B x slot), drawn by the M4 */
-    TXC_OFF0 = 8,       /* window byte offset of THIS attempt's PSDU (first copy, or the Retry-bit copy) */
-    TXC_N0 = 9,         /* (WMAC_M4TXJ) the PSDU job's bytes | WJ_DESC: 8-byte multiple incl. PLCP room + zero pad */
-    TXC_GAIN = 12,      /* 12..14: OFDM gain words w1..w3 (kernels/wifi_tx doc 2.1) */
-    TXC_PAR = 16,       /* 16..22: the parameter block (wmac_txphy.h: 7 OFDM / 6 DSSS words) */
-    TXC_WORDS = 32
-};
-#define TXC_MAGIC_V         0x51525854u
-#define TF_NEED_ACK         1u
-#define TF_DSSS             2u
-#define TF_CCA              4u
-#define WJ_DESC             0x40000u
-#define WSTA_PSDU_MAX       1940u
-#define SB_ST_HEAD          1u
-#define SB_TXRES            12u
-#define SB_TXLVL            15u
-#define S_ACKED             1u
-#define S_NOACK             2u
-#define S_CCA_TO            3u
-#define S_DROPPED           4u
-#define KICK_MSB            0x4B000000u
+/* the TX manager's core: wmac_txm.c (pure C, host-tested: test/test_wmac_txm.py); this file is its FreeRTOS / hardware
+ * side: the TXM control block (host <-> M4), the kick, the TX task, the idle-hook wake, the measurements */
+#define WSTA_PSDU_MAX       WMAC_TXM_PSDU_MAX
+#define KICK_MSB            0x4B000000u     /* (WM_TXT only: the old mailbox kick of the r2k draft, a two-way probe) */
 
 extern struct avi_hndlr * pAviHndlr;
 
-/* ---- host -> M4 TX request (16 words in a TCMU ring; the PSDU copies stay in the host's TX slot) ---- */
+/* TXM block words (host <-> M4, TCMU WMAC_TXM_OFF) */
 enum {
-    RQ_MAGIC = 0,       /* 0x51545834 "4TXQ" | nothing else */
-    RQ_FLAGS,           /* TF_* | short preamble << 8 */
-    RQ_RATE,            /* OFDM: the PLCP RATE code; DSSS: 1 / 2 */
-    RQ_LEN,             /* PSDU octets incl. FCS */
-    RQ_OFF0, RQ_OFF1,   /* window byte offsets of the PSDU (first) and its Retry-bit copy (0 = none) */
-    RQ_RLIM,            /* transmissions allowed */
-    RQ_CW,              /* CWmin | CWmax << 16 (2^k - 1) */
-    RQ_SEED,            /* OFDM scrambler seed (7 bits) */
-    RQ_COOKIE,
-    RQ_GAIN,            /* 10..12 OFDM gain words */
-    RQ_WORDS = 16
-};
-#define RQ_MAGIC_V          0x51545834u
-
-/* TXM block words (host <-> M4) */
-enum {
-    TM_MAGIC = 0, TM_GEN, TM_FLAGS, TM_RING, TM_RMASK, TM_HEAD, TM_TAIL, TM_CMD, TM_SB, TM_SLOT, TM_LFSR,
-    TM_ATTEMPTS, TM_ACKED, TM_NOACK, TM_CCA, TM_DROPPED, TM_RETRIES, TM_BAD, TM_STAT_HEAD, TM_STAT,
+    TM_MAGIC = 0,       /* host: 0x4D54344D "M4TM" */
+    TM_GEN,             /* host: + 1 after a change of the words below -> the M4 takes them */
+    TM_FLAGS,           /* host: TMF_* */
+    TM_RING,            /* host: request ring (TCMU address; RQ_WORDS per entry) */
+    TM_RMASK,           /* host: entries - 1 */
+    TM_HEAD,            /* host: requests posted (free running) */
+    TM_TAIL,            /* M4: requests taken */
+    TM_WIN,             /* host: the station's window as the M4 addresses it (TXC at + 0x68, status block at + 0x100) */
+    TM_STG,             /* host: the ACK stage block in the window (M4 address); 0 = none */
+    TM_SLOT,            /* host: slot samples OFDM | DSSS << 16 (0: 180 / 400) */
+    TM_LFSR,            /* M4: the backoff LFSR (host: its seed before RUN) */
+    TM_ATTEMPTS, TM_ACKED, TM_NOACK, TM_CCA, TM_DROPPED, TM_RETRIES, TM_BAD,
+    TM_STAT_HEAD,       /* M4: status entries written */
+    TM_STAT,            /* host: status ring (ST_WORDS per entry; M4 address) */
+    TM_SMASK,           /* host: entries - 1 */
+    TM_SEED,            /* host: the responses' OFDM scrambler seed (the stage block's word 0) */
+    TM_KICKS, TM_STALE, TM_STEPS, TM_GEN_SEEN, TM_STAGED,
     TM_WORDS = 128
 };
+#define TMF_NOKICK          1u      /* host emulation of the VSPA side (WM_TXSTEP tests): no kick */
+#define TMF_RUN             2u      /* the TX task serves the ring */
+#define TMF_AMPDU           4u      /* the station image has the Block Ack (STA_AMPDU=1): its blocks too */
+#define TM_MAGIC_V          0x4D54344Du
 
-/* the TX manager's state (one request in work; the VSPA has at most one attempt) */
-static struct
-{
-    uint32_t rq[ RQ_WORDS ];
-    uint32_t busy, att, cw, seq, sth, lfsr;
-} T;
+static WmacTxm T;
+static WmacTxmIo IO;
+static volatile uint32_t ulTxRun, ulTxSbSeen;
 
-static uint32_t ulSlotSamples( uint32_t flags )
+static void vKick( void )   /* HOST_VCPU_FLAGS1 bit 0: the next segment refreshes config + TXC (WSP_M4KICK) */
 {
-    return ( flags & TF_DSSS ) ? 400u : 180u;   /* 20 us long slot / 9 us (20 MSps samples), IFS_DSSS / IFS_ERP */
+    if( TXM[ TM_FLAGS ] & TMF_NOKICK )
+    {
+        return;
+    }
+    OUT_32( &VR->host_vcpu_flags1, 1u );
 }
 
-/* build the attempt's command into c[] (TXC_WORDS); returns 0 or an error */
-static uint32_t ulTxBuild( const uint32_t * rq, uint32_t att, uint32_t cw, uint32_t seq, uint32_t * lfsr,
-                           volatile uint32_t * c )
+static void vPublish( void )
 {
-    uint32_t blk[ 8 ], plcp[ WTP_PLCP_WORDS ], n, i, fl = rq[ RQ_FLAGS ] & 7u, b, nb;
-
-    for( i = 0; i < 8; i++ )
-    {
-        blk[ i ] = 0;
-    }
-    if( fl & TF_DSSS )
-    {
-        n = ulWtpDsss( rq[ RQ_RATE ], ( rq[ RQ_FLAGS ] >> 8 ) & 1u, rq[ RQ_LEN ], blk, plcp );
-        nb = ( 4u * WTP_PLCP_WORDS + rq[ RQ_LEN ] + 7u ) & ~7u;
-    }
-    else
-    {
-        n = ulWtpOfdm( rq[ RQ_RATE ], rq[ RQ_LEN ], rq[ RQ_SEED ], blk );
-        nb = ( rq[ RQ_LEN ] + 4u * 9u + 7u ) & ~7u;     /* + the 9 zero words the FECU reads behind the PSDU */
-    }
-    if( !n || rq[ RQ_LEN ] > WSTA_PSDU_MAX )
-    {
-        return 1;
-    }
-    *lfsr = ulWtpLfsr( *lfsr );
-    b = ( *lfsr & cw ) * ulSlotSamples( fl );           /* B = LFSR & CW, REM = B x slot (wmac.sx backoff) */
-    c[ TXC_FLAGS ] = fl;
-    c[ TXC_REM ] = b;
-    c[ TXC_OFF0 ] = ( att && rq[ RQ_OFF1 ] ) ? rq[ RQ_OFF1 ] : rq[ RQ_OFF0 ];
-    c[ TXC_N0 ] = nb | WJ_DESC;
-    for( i = 0; i < 3; i++ )
-    {
-        c[ TXC_GAIN + i ] = rq[ RQ_GAIN + i ];
-    }
-    for( i = 0; i < 7; i++ )
-    {
-        c[ TXC_PAR + i ] = blk[ i ];
-    }
-    c[ TXC_MAGIC ] = TXC_MAGIC_V;
-    dmb();
-    c[ TXC_SEQ ] = seq;     /* last: a new SEQ is the VSPA's "take it" */
-    return 0;
+    TXM[ TM_TAIL ] = T.tail;
+    TXM[ TM_LFSR ] = T.lfsr;
+    TXM[ TM_ATTEMPTS ] = T.attempts;
+    TXM[ TM_ACKED ] = T.acked;
+    TXM[ TM_NOACK ] = T.noack;
+    TXM[ TM_CCA ] = T.cca;
+    TXM[ TM_DROPPED ] = T.dropped;
+    TXM[ TM_RETRIES ] = T.retries;
+    TXM[ TM_BAD ] = T.bad;
+    TXM[ TM_STAT_HEAD ] = T.stat_head;
+    TXM[ TM_KICKS ] = T.kicks;
+    TXM[ TM_STALE ] = T.stale;
 }
 
-static void vKick( uint32_t seq )   /* mailbox-1 opcode 0x4B: refresh the config + TX command at the next segment */
+/* the host's configuration (TM_GEN moved): io, the stage block's M4 part */
+static void vTakeConfig( void )
 {
-    if( TXM[ TM_FLAGS ] & 1u )
+    IO.ring = ( volatile uint32_t * ) TXM[ TM_RING ];
+    IO.rmask = TXM[ TM_RMASK ];
+    IO.win = ( volatile uint32_t * ) TXM[ TM_WIN ];
+    IO.stat = ( volatile uint32_t * ) TXM[ TM_STAT ];
+    IO.smask = TXM[ TM_SMASK ];
+    IO.slot_ofdm = TXM[ TM_SLOT ] & 0xFFFFu;
+    IO.slot_dsss = TXM[ TM_SLOT ] >> 16;
+    if( TXM[ TM_STG ] )
     {
-        return;     /* host emulation of the VSPA side (WM_TXSTEP tests): no kick */
+        TXM[ TM_STAGED ] = ulWmacTxmStage( ( volatile uint32_t * ) TXM[ TM_STG ], TXM[ TM_SEED ],
+                                           ( TXM[ TM_FLAGS ] & TMF_AMPDU ) != 0 );
     }
-    OUT_32( &VR->host_out_1_msb, KICK_MSB );
-    dmb();
-    OUT_32( &VR->host_out_1_lsb, seq );
+    if( !T.busy && TXM[ TM_LFSR ] )
+    {
+        T.lfsr = TXM[ TM_LFSR ];        /* (the host's seed; the M4 publishes the running state there) */
+    }
+    TXM[ TM_GEN_SEEN ] = TXM[ TM_GEN ];
 }
 
-/* The TX manager's step (draft; needs the VSPA's WMAC_M4TX image): called by the MAC task after every status-block
- * change and every new request. sb = the status block (TCMU in the target layout), c = the TXC block. */
-static void vWmacTxStep( volatile uint32_t * sb, volatile uint32_t * c )
+static void vWmacTxStep( void )
 {
-    volatile uint32_t * ring = ( volatile uint32_t * ) TXM[ TM_RING ];
-    uint32_t res, i;
-
-    if( T.busy && sb[ SB_ST_HEAD ] != T.sth )
+    if( TXM[ TM_MAGIC ] != TM_MAGIC_V )
     {
-        T.sth = sb[ SB_ST_HEAD ];
-        res = sb[ SB_TXRES ];
-        if( ( res >> 8 ) == ( T.seq & 0xFFFFFFu ) )     /* this attempt's answer */
-        {
-            res &= 0xFF;
-            TXM[ TM_ATTEMPTS ]++;
-            if( res == S_NOACK && T.att + 1u < T.rq[ RQ_RLIM ] )
-            {
-                T.att++;
-                TXM[ TM_RETRIES ]++;
-                T.cw = 2u * T.cw + 1u;                  /* CW = min(2 CW + 1, CWmax) */
-                if( T.cw > ( T.rq[ RQ_CW ] >> 16 ) )
-                {
-                    T.cw = T.rq[ RQ_CW ] >> 16;
-                }
-                T.seq++;
-                if( ulTxBuild( T.rq, T.att, T.cw, T.seq, &T.lfsr, c ) == 0 )
-                {
-                    vKick( T.seq );
-                    return;
-                }
-                res = S_DROPPED;
-            }
-            /* final: one status per request (cookie | result | attempts) into the status ring */
-            {
-                volatile uint32_t * st = ( volatile uint32_t * ) TXM[ TM_STAT ];
-                uint32_t h = TXM[ TM_STAT_HEAD ];
-
-                if( st )
-                {
-                    st[ 2 * ( h & 15u ) ] = T.rq[ RQ_COOKIE ];
-                    st[ 2 * ( h & 15u ) + 1 ] = res | ( T.att + 1u ) << 8 | sb[ SB_TXLVL ] << 16;
-                    dmb();
-                }
-                TXM[ TM_STAT_HEAD ] = h + 1u;
-            }
-            TXM[ res == S_ACKED ? TM_ACKED : res == S_NOACK ? TM_NOACK : res == S_CCA_TO ? TM_CCA : TM_DROPPED ]++;
-            T.busy = 0;
-            TXM[ TM_TAIL ]++;
-        }
+        return;
     }
-    if( !T.busy && ring && TXM[ TM_HEAD ] != TXM[ TM_TAIL ] )
+    if( TXM[ TM_GEN ] != TXM[ TM_GEN_SEEN ] )
     {
-        volatile uint32_t * q = ring + RQ_WORDS * ( TXM[ TM_TAIL ] & TXM[ TM_RMASK ] );
+        vTakeConfig();
+    }
+    if( !IO.win )
+    {
+        return;
+    }
+    TXM[ TM_STEPS ]++;
+    if( ulWmacTxmStep( &T, &IO, TXM[ TM_HEAD ] ) )
+    {
+        vKick();
+    }
+    vPublish();
+}
 
-        for( i = 0; i < RQ_WORDS; i++ )
-        {
-            T.rq[ i ] = q[ i ];
-        }
-        if( T.rq[ RQ_MAGIC ] != RQ_MAGIC_V || T.rq[ RQ_RLIM ] == 0 )
-        {
-            TXM[ TM_BAD ]++;
-            TXM[ TM_TAIL ]++;
-            return;
-        }
-        T.att = 0;
-        T.cw = T.rq[ RQ_CW ] & 0xFFFFu;
-        T.seq++;
-        if( ulTxBuild( T.rq, 0, T.cw, T.seq, &T.lfsr, c ) )
-        {
-            TXM[ TM_BAD ]++;
-            TXM[ TM_TAIL ]++;
-            return;
-        }
-        T.sth = sb[ SB_ST_HEAD ];
-        T.busy = 1;
-        vKick( T.seq );
+/* the loader's (re)start hook (wmac_ld.c, before the wake): TXC SEQ 0, the attempt in work goes out again after it */
+void vWmacTxRestart( void )
+{
+    if( IO.win )
+    {
+        vWmacTxmReset( &T, &IO );
     }
 }
 
@@ -346,7 +264,20 @@ static void vTxt( void )
             rq[ RQ_LEN ] = ulTxtLen[ ( i / 10 ) & 3 ];
             rq[ RQ_SEED ] = ( i * 37u ) & 0x7Fu;
             seq++;
-            ( void ) ulTxBuild( rq, i & 1u, 15u << ( i & 3 ), seq, &lfsr, c );
+            {
+                static WmacTxm x;
+                WmacTxmIo io = { 0, 0, c - WMAC_TXC_WIN_OFF / 4u, 0, 0, 0, 0 };
+
+                for( uint32_t k = 0; k < RQ_WORDS; k++ )
+                {
+                    x.rq[ k ] = rq[ k ];
+                }
+                x.att = i & 1u;
+                x.cw = 15u << ( i & 3 );
+                x.lfsr = lfsr;
+                ( void ) ulWmacTxmBuild( &x, &io );
+                lfsr = x.lfsr;
+            }
         }
         t_done = ulWmacCyc();
         vS( 0, t_ans - t_kick );
@@ -425,6 +356,16 @@ void vWmacTxIdle( uint32_t now )
     volatile uint32_t * p = pSbl;
     uint32_t v;
 
+    /* the TX manager's wake: a new request or a new answer in the status block (st_head) */
+    if( ulTxRun && IO.win && xTxTask )
+    {
+        v = IO.win[ WMAC_SB_WIN_OFF / 4u + SB_ST_HEAD ] ^ TXM[ TM_HEAD ] ^ TXM[ TM_GEN ];
+        if( v != ulTxSbSeen )
+        {
+            ulTxSbSeen = v;
+            xTaskNotifyGive( xTxTask );
+        }
+    }
     if( !p )
     {
         return;
@@ -466,16 +407,28 @@ static uint32_t ulSbLat( void )
     return 0;
 }
 
+static volatile uint32_t ulTxtReq;
+
 static void vTxTask( void * pv )
 {
     ( void ) pv;
     for( ;; )
     {
-        ulTaskNotifyTake( pdTRUE, portMAX_DELAY );
-        vTxt();
-        ulTxCmdRes = 0;
-        dmb();
-        ulTxCmdDone = 1;
+        ( void ) ulTaskNotifyTake( pdTRUE, ulTxRun ? 2u : portMAX_DELAY );     /* (2 ticks: a lost wake costs 1.5 ms) */
+        if( ulTxtReq )
+        {
+            ulTxtReq = 0;
+            vTxt();
+            ulTxCmdRes = 0;
+            dmb();
+            ulTxCmdDone = 1;
+            continue;
+        }
+        ulTxRun = ( TXM[ TM_FLAGS ] & TMF_RUN ) != 0;
+        if( ulTxRun )
+        {
+            vWmacTxStep();
+        }
     }
 }
 
@@ -484,11 +437,12 @@ uint32_t ulWmacTxCmd( uint32_t op )
     switch( op )
     {
         case WM_TXT:
-            if( !xTxTask )
+            if( !xTxTask || ulTxRun )
             {
                 return 2;
             }
             ulTxCmdDone = 0;
+            ulTxtReq = 1;
             xTaskNotifyGive( xTxTask );
             while( !ulTxCmdDone )
             {
@@ -497,17 +451,24 @@ uint32_t ulWmacTxCmd( uint32_t op )
             return ulTxCmdRes;
         case WM_TXSELF: return ulTxSelf();
         case WM_SBLAT: return ulSbLat();
-        case WM_TXSTEP:     /* one TX manager step against TXM[TM_SB] / TXM[TM_CMD] (TCMU), a1 times */
-            if( TXM[ TM_MAGIC ] != 0x4D54344Du || !TXM[ TM_SB ] || !TXM[ TM_CMD ] )
+        case WM_TXSTEP:     /* a1 single steps of the TX manager on the TXM block's window (TMF_NOKICK: the host plays
+                             * the VSPA in TCMU); with TMF_RUN set it only (re)starts the task's service */
+            if( TXM[ TM_MAGIC ] != TM_MAGIC_V || !TXM[ TM_WIN ] )
             {
                 return 1;
+            }
+            if( TXM[ TM_FLAGS ] & TMF_RUN )
+            {
+                ulTxRun = 1;
+                xTaskNotifyGive( xTxTask );
+                return 0;
             }
             {
                 uint32_t i;
 
                 for( i = 0; i < ( CMD[ 1 ] ? CMD[ 1 ] : 1u ); i++ )
                 {
-                    vWmacTxStep( ( volatile uint32_t * ) TXM[ TM_SB ], ( volatile uint32_t * ) TXM[ TM_CMD ] );
+                    vWmacTxStep();
                 }
                 RES[ 0 ] = T.busy | T.att << 8;
                 RES[ 1 ] = T.seq;
@@ -527,7 +488,7 @@ void vWmacTxInit( void )
     {
         TXM[ i ] = 0;
     }
-    T.lfsr = 0xACE1u;
+    vWmacTxmInit( &T, 0xACE1u );
     if( xTaskCreate( vTxTask, "wmtx", configMINIMAL_STACK_SIZE * 2, NULL, WMAC_TX_PRIORITY, &xTxTask ) != pdPASS )
     {
         xTxTask = 0;

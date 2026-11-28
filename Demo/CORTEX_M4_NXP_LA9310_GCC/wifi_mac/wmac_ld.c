@@ -421,6 +421,7 @@ static uint32_t ulRestart( uint32_t flags, uint32_t * e )
         r |= LR_LOAD;
     }
     e[ 6 ] = ulWmacCyc() - t0;
+    vWmacTxRestart();   /* (la9310-wifi docs/PH3.md) TXC SEQ 0 before the wake: the new image's last-taken SEQ is 0 */
     tw = ulWmacCyc();
     if( ulWake( &lat ) == 0 )
     {
