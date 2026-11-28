@@ -598,6 +598,14 @@ uint32_t ulWmacLdCmd( uint32_t op )
         LDS[ LS_MAGIC ] = WMAC_LDS_MAGIC;
     }
     LDS[ LS_LAST_OP ] = op;
+    if( op != WM_LD_PARK && op != WM_LD_ABORT && op != WM_LD_PEEK &&
+        ( LDD[ LD_MAGIC ] != WMAC_LDD_MAGIC || LDD[ LD_WIN_EP ] == 0 ) )
+    {
+        /* nothing staged (la9310-wifi W27_ST2_BOARD): ulNw() would read the status block at M4 address 0x8C,
+           a bus access that never completes on this M4 (seen on silicon: the M4 wedged in WM_LD_RESTART) */
+        LDS[ LS_LAST_ERR ] = 0xFE;
+        return 0xFE;
+    }
     switch( op )
     {
         case WM_LD_PARK: r = ulPark(); break;
