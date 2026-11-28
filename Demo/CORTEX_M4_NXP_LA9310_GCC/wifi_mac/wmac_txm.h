@@ -29,7 +29,7 @@ enum {
     TXC_OFF0 = 8,       /* window byte offset of the PSDU job: this attempt's PSDU - 32 (DSSS: PLCP words in its last 24) */
     TXC_N0 = 9,         /* the job's bytes | WJ_DESC: 8-byte multiple, 32 + PSDU (+ 9 zero words for OFDM) */
     TXC_GAIN = 12,      /* 12..14: OFDM gain words w1..w3 */
-    TXC_PAR = 16,       /* 16..22: the parameter block (wmac_txphy.h) */
+    TXC_PAR = 16,       /* 16..26: the parameter block (wmac_txphy.h; OFDM / DSSS 16..22, HT 16..26) */
     TXC_SEQ = 31,       /* last word: != the last taken = take it */
     TXC_WORDS = 32
 };
@@ -42,8 +42,8 @@ enum {
  * octets of room in front of it and, for OFDM, 9 zero words behind it) */
 enum {
     RQ_MAGIC = 0,       /* 0x51545834 "4TXQ" */
-    RQ_FLAGS,           /* TF_* | short preamble << 8 */
-    RQ_RATE,            /* OFDM: the PLCP RATE code; DSSS: 1 / 2 */
+    RQ_FLAGS,           /* TF_* | short preamble << 8 | HT aggregation bit << 9 */
+    RQ_RATE,            /* OFDM: the PLCP RATE code; DSSS: 1 / 2; TF_HT: the MCS 0..7 (la9310-wifi docs/HT_TX.md) */
     RQ_LEN,             /* PSDU octets incl. FCS */
     RQ_OFF0, RQ_OFF1,   /* window byte offsets of the PSDU (first) and its Retry-bit copy (0 = none); 32-byte aligned */
     RQ_RLIM,            /* transmissions allowed */
@@ -57,6 +57,7 @@ enum {
 #define TF_NEED_ACK         1u
 #define TF_DSSS             2u
 #define TF_CCA              4u
+#define TF_HT               16u     /* an HT-mixed own frame (MCS in RQ_RATE; needs the -DWSTA_HTTX=1 station image) */
 #define WJ_DESC             0x40000u
 #define SB_ST_HEAD          1u
 #define SB_NW               3u

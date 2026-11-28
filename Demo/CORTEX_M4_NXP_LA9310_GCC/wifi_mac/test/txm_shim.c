@@ -24,3 +24,4 @@ uint32_t h_dsss( uint32_t r, uint32_t sh, uint32_t n, uint32_t * b, uint32_t * p
 uint32_t h_next( void ) { return ulWmacTxmNext( &T ); }
 static WmacTxmWake W;
 uint32_t h_wake( uint32_t sth, uint32_t head, uint32_t gen, uint32_t rst ) { return ulWmacTxmWake( &W, sth, head, gen, rst ); }
+uint32_t h_ht( uint32_t m, uint32_t n, uint32_t s, uint32_t f, uint32_t * b ) { return ulWtpHt( m, n, s, f, b ); }

@@ -19,7 +19,7 @@ BUILD = os.path.join(HERE, "build")
 TXC, SB = 0x68 // 4, 0x100 // 4
 SEQ, FLAGS, REM, OFF0, N0, GAIN, PAR = 31, 2, 3, 8, 9, 12, 16
 RQ_MAGIC = 0x51545834
-TF_NEED_ACK, TF_DSSS, TF_CCA = 1, 2, 4
+TF_NEED_ACK, TF_DSSS, TF_CCA, TF_HT = 1, 2, 4, 16
 ACK, NOACK, CCA_TO, DROPPED = 1, 2, 3, 4
 # WmacTxm word offsets (wmac_txm.h)
 T_BUSY, T_ATT, T_CW, T_SEQ, T_STH, T_LFSR, T_REISSUE, T_TAIL, T_SHEAD = 16, 17, 18, 19, 20, 21, 22, 23, 24
@@ -39,7 +39,7 @@ def h():
     L = C.CDLL(so)
     for f in ("h_ring", "h_win", "h_stat", "h_t"):
         getattr(L, f).restype = C.POINTER(C.c_uint32)
-    for f in ("h_step", "h_stage", "h_ofdm", "h_dsss", "h_t_words", "h_next", "h_wake"):
+    for f in ("h_step", "h_stage", "h_ofdm", "h_dsss", "h_t_words", "h_next", "h_wake", "h_ht"):
         getattr(L, f).restype = C.c_uint32
     L.h_init(0xACE1)
     for f in ("h_ring", "h_win", "h_stat"):
@@ -258,3 +258,30 @@ def test_host_head_behind_the_tail_takes_nothing(h):
     Vspa(h).run([ACK], 1)
     assert t(h, T_TAIL) == 1
     assert h.h_step(0) == 0 and t(h, T_TAIL) == 1 and t(h, T_BAD) == 0 and t(h, T_DROPPED) == 0
+
+
+def test_ht_request_block_and_flags(h):
+    """an HT-mixed own frame (la9310-wifi docs/HT_TX.md): MCS in the rate word, the 11-word HT block in TXC 16..26, the
+    VSPA's flags OFDM (TF_HT stays on the M4), the OFDM job with the 9 pad words, the OFDM slot; the aggregation bit
+    (flags bit 9) reaches the HT-SIG; a legacy request after it leaves words 23..26 zero; MCS 8 is a bad request"""
+    post(h, 0, TF_NEED_ACK | TF_CCA | TF_HT, 7, 1536)
+    post(h, 1, TF_HT | 1 << 9, 3, 200)
+    post(h, 2, TF_CCA, 0xB, 60)
+    post(h, 3, TF_HT, 8, 100)
+    v = Vspa(h)
+    v.run([ACK, ACK, ACK], 4)
+    blk = (C.c_uint32 * 12)()
+    assert h.h_ht(7, 1536, 0x5D, 0, blk) == -(-(8 * 1536 + 22) // 260)
+    c = v.cmds[0]
+    assert c[PAR:PAR + 11] == list(blk)[:11]
+    assert blk[3] == 1 << 24 | 1 << 20 | 6 << 16 | (48 + 9) and blk[6] == 0x5D | 10 << 24
+    assert c[FLAGS] == TF_NEED_ACK | TF_CCA and c[N0] == ((32 + 1536 + 36 + 7) & ~7) | 0x40000
+    assert c[REM] == (lfsr(0xACE1) & 15) * 180
+    b2 = (C.c_uint32 * 12)()
+    h.h_ht(3, 200, 0x5D, 1, b2)
+    b3 = (C.c_uint32 * 12)()
+    h.h_ht(3, 200, 0x5D, 0, b3)
+    assert v.cmds[1][PAR:PAR + 11] == list(b2)[:11] and list(b2)[7:11] != list(b3)[7:11]
+    assert v.cmds[2][PAR + 7:PAR + 11] == [0, 0, 0, 0] and v.cmds[2][PAR + 3] == 1 << 24 | 1 << 16 | (-(-(8 * 60 + 22) // 24) + 5)
+    s = h.h_stat()
+    assert s[4 * 3 + 1] & 0xFF == DROPPED and t(h, T_BAD) == 1
