@@ -156,7 +156,10 @@ void vWmacTxIdle( uint32_t now );
 
 enum {  /* RXC words (host writes all, then RXC_GEN last) */
     RXC_MAGIC = 0, RXC_GEN, RXC_FLAGS, RXC_TCMU_REC, RXC_VMASK, RXC_WIN_EP, RXC_SB_OFF, RXC_HREC_OFF, RXC_HMASK,
-    RXC_RING_OFF, RXC_TCMU_PSDU, RXC_TSLOT, RXC_HPSDU_OFF, RXC_HSLOT, RXC_EVT_BIT, RXC_STUCK_CYC, RXC_WORDS = 32
+    RXC_RING_OFF, RXC_TCMU_PSDU, RXC_TSLOT, RXC_HPSDU_OFF, RXC_HSLOT, RXC_EVT_BIT, RXC_STUCK_CYC,
+    RXC_PSHIFT,         /* (WMAC_RXF_AMPDU only) the VSPA's PSDU slot shift s = its config word 16: TCMU slot of key q =
+                         * ((q << s) & vmask) * tslot, up to tslot << s octets (la9310-wifi docs/ST2_VSPA.md 6.3) */
+    RXC_WORDS = 32
 };
 #define WMAC_RXF_ENABLE     1u          /* run (0: stop) */
 #define WMAC_RXF_MSI        2u          /* one IRQ-mux MSI per batch */
@@ -167,6 +170,12 @@ enum {  /* RXC words (host writes all, then RXC_GEN last) */
 #define WMAC_RXF_MSI_VEC    64u         /* MSI: raise the dedicated PCIe MSI vector RXC_EVT_BIT (6 = MSI_IRQ_UNUSED_2)
                                          * directly instead of the IRQ-mux event: la9310shiva's mux handler runs
                                          * nested virqs from a forced IRQ thread, which hangs the PREEMPT_RT host */
+#define WMAC_RXF_AMPDU      128u        /* HT stage 2 (la9310-wifi docs/ST2_HOST.md; needs WMAC_RXF_PSDU): walk the VSPA's
+                                         * verdict words of an A-MPDU record, one descriptor + one eDMA per MPDU; PSDU
+                                         * slots of tslot << RXC_PSHIFT; host PSDU slot = descriptor index & hmask */
+#define WMAC_RXF_HTAIL      256u        /* the host writes its consumed descriptor index at ring + 4: the M4 never
+                                         * overwrites a descriptor (or its PSDU slot) the host has not taken (dropped and
+                                         * counted instead) */
 
 enum {  /* RXS words */
     RXS_MAGIC = 0, RXS_VERSION, RXS_GEN_ACK, RXS_STATUS, RXS_ON, RXS_K, RXS_D, RXS_VHEAD, RXS_FORWARDED, RXS_LOST,
@@ -175,14 +184,26 @@ enum {  /* RXS words */
     RXS_EMPTY_WAKES, RXS_LOOPS, RXS_PARTIAL, RXS_WORDS = 32
 };
 
+/* A-MPDU counters (WMAC_RXF_AMPDU; M4 -> host), 16 words at 0x200011C0 (free space behind the command block); its
+ * magic tells the host that this M4 image has the stage-2 RX path */
+#define WMAC_RXS2_OFF       0x1C0u
+#define WMAC_RXS2_MAGIC     0x3252344Du /* "M4R2" */
+enum {
+    RX2_MAGIC = 0, RX2_AMPDUS, RX2_MPDUS, RX2_MPDU_OK, RX2_MPDU_BAD, RX2_TRUNC, RX2_OVER, RX2_RING_FULL, RX2_TAIL_READS,
+    RX2_TOOLONG, RX2_EMPTY, RX2_MAX_MPDUS, RX2_CYC_MAX, RX2_OWN_READS, RX2_BA, RX2_COPIED, RX2_WORDS = 16
+};
+
 /* descriptor (docs/HT_M4_MAC.md 4.3): 0 magic | d << 16, 1 VSPA record index k, 2 window offset of the PSDU (0: none),
  * 3 length (14 b) | index in the A-MPDU << 14 (6 b) | MPDU count << 20 (6 b) | kind << 26 (4 b), 4 verdict,
  * 5 sequence control | TID << 16 | valid bit 31 (M3 only), 6 BA (0), 7 M4 SysTick-cycle timestamp */
 #define WMAC_DK_RECORD      0u
 #define WMAC_DK_MPDU        1u
 #define WMAC_DV_FCS_OK      ( 1u << 0 )
+#define WMAC_DV_TRUNC       ( 1u << 2 )   /* A-MPDU: the MPDU runs past the PSDU (bad) */
 #define WMAC_DV_FIRST       ( 1u << 3 )
 #define WMAC_DV_LAST        ( 1u << 4 )
+#define WMAC_DV_AMPDU       ( 1u << 5 )   /* an MPDU of an A-MPDU (record word 7 != the residue); word 6 = the record's SIG */
+#define WMAC_DV_BA          ( 1u << 6 )   /* the VSPA's Block Ack covered it: record status bit 8 and QoS data to us */
 #define WMAC_DV_DSSS        ( 1u << 8 )
 #define WMAC_DV_PSDU_M4     ( 1u << 9 )
 #define WMAC_DV_STATUS_SHIFT 12
