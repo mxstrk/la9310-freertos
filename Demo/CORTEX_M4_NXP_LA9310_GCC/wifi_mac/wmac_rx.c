@@ -65,6 +65,38 @@ static struct
 } C;
 static uint32_t ulK, ulD, ulSigD, ulStuckK, ulStuckT, ulTail;
 static uint32_t ulAmpEnt[ WMAC_AMP_MAX ];   /* the walk of one A-MPDU (static: the task's stack is 1 KB) */
+static uint32_t ulBaNote[ 17 ];             /* (A-MPDU TX) the last Block Ack record: k + 1, its 16 words */
+
+/* (A-MPDU TX, la9310-wifi docs/AMPDU_TX.md, wmac_tx.c) the VSPA's record k if it was a Block Ack: 1 = w (16 words),
+ * 0 = record k not taken yet, -1 = taken and not a Block Ack (or overwritten), -2 = the RX path is off (the TX side
+ * reads the host's record log then) */
+void vWmacRxPoke( void )
+{
+    if( xRxTask )
+    {
+        xTaskNotifyGive( xRxTask );
+    }
+}
+
+int iWmacRxBa( uint32_t k, uint32_t * w )
+{
+    uint32_t i;
+
+    if( !ulRxOn )
+    {
+        return -2;
+    }
+    if( ulBaNote[ 0 ] == k + 1u )
+    {
+        for( i = 0; i < 16u; i++ )
+        {
+            w[ i ] = ulBaNote[ 1u + i ];
+        }
+        dmb();
+        return ulBaNote[ 0 ] == k + 1u ? 1 : -1;
+    }
+    return ( int32_t ) ( ulK - k ) > 0 ? -1 : 0;
+}
 
 static inline volatile uint32_t * pxSlot( uint32_t k )
 {
@@ -537,6 +569,17 @@ static uint32_t ulService( void )
         for( i = 0; i < 16; i++ )
         {
             s[ i ] = POISON;
+        }
+        if( ( w[ 8 ] & 0xFFu ) == 0x94u && w[ 3 ] != DSSS_MARK )
+        {   /* a Block Ack (FC 0x94): kept for the TX side (the answer of an own A-MPDU / BlockAckReq) */
+            ulBaNote[ 0 ] = 0;
+            dmb();
+            for( i = 0; i < 16; i++ )
+            {
+                ulBaNote[ 1u + i ] = w[ i ];
+            }
+            dmb();
+            ulBaNote[ 0 ] = ulK + 1u;
         }
         vForward( ulK, w );
         ulK++;

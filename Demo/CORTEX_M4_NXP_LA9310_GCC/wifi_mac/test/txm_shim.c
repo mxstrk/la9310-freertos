@@ -8,7 +8,7 @@
 
 static uint32_t ring[ 4 * RQ_WORDS ], win[ 0x4000 ], stat[ 8 * ST_WORDS ];
 static WmacTxm T;
-static WmacTxmIo IO = { ring, 3, win, stat, 7, 0, 0 };
+static WmacTxmIo IO = { ring, 3, win, stat, 7, 0, 0, 0 };
 
 uint32_t * h_ring( void ) { return ring; }
 uint32_t * h_win( void ) { return win; }

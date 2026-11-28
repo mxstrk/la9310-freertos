@@ -99,7 +99,7 @@ uint32_t ulWtpHt( uint32_t mcs, uint32_t octets, uint32_t seed7, uint32_t flags,
 {
     uint32_t m, nbpsc, mod, plen, ndbps, nbits, nsym, npad, b[ 2 ], i, crc, fb;
 
-    if( mcs > 7u || octets == 0 || octets > 4095u )
+    if( mcs > 7u || octets == 0 || octets > 65535u )   /* (A-MPDUs: the 16-bit HT LENGTH, la9310-wifi docs/AMPDU_TX.md) */
     {
         return 0;
     }
@@ -110,6 +110,10 @@ uint32_t ulWtpHt( uint32_t mcs, uint32_t octets, uint32_t seed7, uint32_t flags,
     ndbps = m >> 16;
     nbits = 8u * octets + 22u;
     nsym = ( nbits + ndbps - 1u ) / ndbps;
+    if( 3u * nsym + 9u > 4095u )
+    {
+        return 0;               /* the spoofed L-SIG LENGTH: TXTIME <= 5.484 ms (aPPDUMaxTime) */
+    }
     npad = nsym * ndbps - nbits;
     blk[ 0 ] = 1u | nbpsc << 1 | mod << 4 | 1u << 8 | 1u << 12 | 1u << 16;
     blk[ 1 ] = ( 52u * nbpsc ) << 16 | ndbps;

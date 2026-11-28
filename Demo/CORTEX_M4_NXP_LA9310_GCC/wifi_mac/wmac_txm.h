@@ -21,6 +21,7 @@
 #define WMAC_TXM_H
 
 #include <stdint.h>
+#include "wmac_atx.h"
 
 /* TXC words (the VSPA's _wmac_rq = _wmac_cfg + 26 words with -DWMAC_M4TX) */
 enum {
@@ -37,6 +38,9 @@ enum {
 #define WMAC_SB_WIN_OFF     0x100u      /* the VSPA's status block with -DWMAC_M4TX (WSTA_SB_OFF) */
 #define WMAC_TXM_ROOM       32u         /* octets in front of the PSDU that the job brings (DSSS: its PLCP in the last 24) */
 #define WMAC_TXM_PSDU_MAX   1940u       /* kernels/wifi_sta WSTA_PSDU_MAX */
+#define WMAC_TXM_AMPDU_MAX  65535u      /* (ATX) an A-MPDU: the 16-bit HT LENGTH (and the PPDU time: wmac_txphy.c) */
+#define TXC_LEFT            27u         /* (ATX) the PSDU stream's octets behind the first 1024 (0: none) */
+#define TXC_SRC             28u         /* (ATX) the window offset of stream octet 1024 */
 
 /* host -> M4 request (16 words in a ring; the PSDU copies stay in the host's TX slot in the window, each with >= 32
  * octets of room in front of it and, for OFDM, 9 zero words behind it) */
@@ -70,7 +74,7 @@ enum {
 /* M4 -> host status entry (4 words): cookie, result | attempts << 8, ACK level (the VSPA's word), rx index */
 #define ST_WORDS            4u
 
-typedef struct
+struct WmacTxmIo
 {
     volatile uint32_t * ring;           /* request ring: RQ_WORDS per entry, rmask + 1 entries */
     uint32_t rmask;
@@ -78,7 +82,9 @@ typedef struct
     volatile uint32_t * stat;           /* status ring: ST_WORDS per entry, smask + 1 entries */
     uint32_t smask;
     uint32_t slot_ofdm, slot_dsss;      /* backoff slot in samples (0: 180 / 400, IFS_ERP / IFS_DSSS) */
-} WmacTxmIo;
+    const WmacAtxIo * atx;              /* NULL: one request after the other (PH3); else the ATX mode (wmac_atx.h, a
+                                         * station image built with make STA_ATX=1, la9310-wifi docs/AMPDU_TX.md) */
+};
 
 typedef struct
 {
@@ -86,6 +92,7 @@ typedef struct
     uint32_t busy, att, cw, seq, sth, lfsr, reissue;
     uint32_t tail, stat_head;           /* requests taken / statuses written (free running) */
     uint32_t attempts, acked, noack, cca, dropped, retries, bad, kicks, stale;
+    WmacAtx a;                          /* (ATX mode) */
 } WmacTxm;
 
 void vWmacTxmInit( WmacTxm * t, uint32_t lfsr );
@@ -108,8 +115,11 @@ uint32_t ulWmacTxmStage( volatile uint32_t * stg, uint32_t seed7, uint32_t ampdu
  * a new one, so a host that reads it with TX quiet on its side reads a stable value. */
 static inline uint32_t ulWmacTxmNext( const WmacTxm * t )
 {
-    return t->tail + t->busy;
+    return t->a.scan ? t->a.scan : t->tail + t->busy;   /* (ATX: the requests read) */
 }
+/* (ATX mode) one step; called by ulWmacTxmStep when io->atx. 1 = kick, 2 = call again soon (an answer's record) */
+uint32_t ulWmacAtxStep( WmacTxm * t, const WmacTxmIo * io, uint32_t host_head );
+void vWmacAtxReset( WmacTxm * t, const WmacTxmIo * io );
 
 /* the TX task's wake from the idle hook (la9310-wifi docs/PH3_HOST.md 4.1, 4.2): one compare per input (st_head, the
  * host's head, its generation, the restart sequence), so two inputs that change in the same idle interval cannot

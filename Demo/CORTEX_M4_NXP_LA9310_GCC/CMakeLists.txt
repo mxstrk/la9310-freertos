@@ -255,6 +255,7 @@ if(LA9310_WIFI_MAC)
         "${ProjDirPath}/wifi_mac/wmac_tx.c"
         "${ProjDirPath}/wifi_mac/wmac_txphy.c"
         "${ProjDirPath}/wifi_mac/wmac_txm.c"
+        "${ProjDirPath}/wifi_mac/wmac_atx.c"
         )
 endif()
 

@@ -34,7 +34,7 @@ def h():
     if not shutil.which(cc):
         pytest.skip("no host C compiler")
     subprocess.run([cc, "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-fPIC", "-shared", "-I", WM,
-                    os.path.join(HERE, "txm_shim.c"), os.path.join(WM, "wmac_txm.c"), os.path.join(WM, "wmac_txphy.c"),
+                    os.path.join(HERE, "txm_shim.c"), os.path.join(WM, "wmac_txm.c"), os.path.join(WM, "wmac_atx.c"), os.path.join(WM, "wmac_txphy.c"),
                     "-o", so], check=True)
     L = C.CDLL(so)
     for f in ("h_ring", "h_win", "h_stat", "h_t"):

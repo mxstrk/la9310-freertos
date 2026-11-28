@@ -63,6 +63,15 @@ enum {
                          * re-attaching host aligns TM_HEAD to it, la9310-wifi docs/PH3_HOST.md 4.3) */
     TM_CAPS,            /* M4: TMC_* (what this M4 publishes; 0 = an M4 older than TM_NEXT) */
     TM_RESTARTS,        /* M4: station restarts seen by the TX manager (the wake sequence) */
+    /* (TMF_ATX, la9310-wifi docs/AMPDU_TX.md) */
+    TM_ATXDBG = 30,     /* M4: BA records refused | answer-record waits << 16 */
+    TM_ASM0 = 32,       /* host: the two A-MPDU assembly buffers (window byte offsets, 64-octet aligned) */
+    TM_ASM1,
+    TM_ASMSZ,           /* host: their octets */
+    TM_BA = 36,         /* host: per TID 2 words: on | buf << 8 | ssn << 16; max A-MPDU octets | max subframes << 24 */
+    TM_BAR_GAIN = 52,   /* host: the OFDM 24 Mbit/s gain words (the BlockAckReq), 3 words */
+    TM_BAGEN = 55,      /* host: + 1 after a change of TM_BA / TM_BAR_GAIN */
+    TM_AMPDUS = 56, TM_AMPDU_MPDUS, TM_BA_OK, TM_BA_NONE, TM_BARS, TM_BAR_OK, TM_MPDU_RETRY, TM_MPDU_DROP,
     TM_WORDS = 128
 };
 #define TMF_NOKICK          1u      /* host emulation of the VSPA side (WM_TXSTEP tests): no kick */
@@ -70,11 +79,87 @@ enum {
 #define TMF_AMPDU           4u      /* the station image has the Block Ack (STA_AMPDU=1): its blocks too */
 #define TM_MAGIC_V          0x4D54344Du
 #define TMC_NEXT            1u      /* TM_NEXT is published */
+#define TMF_ATX             8u      /* the station image streams own PSDUs and takes a BA (make STA_ATX=1): the ATX mode */
+#define TMC_ATX             2u      /* this M4 has the ATX mode (A-MPDU TX) */
 
 static WmacTxm T;
 static WmacTxmIo IO;
+static WmacAtxIo AIO;
+#ifdef WMAC_HOST_SHIM
+#include <string.h>
+#else
+#include "la9310_edmaAPI.h"
+#include "../drivers/edma/la9310_edma.h"
+static pvEdmaHandle xTxEdma;
+#endif
+
+/* (ATX) window -> window copy of an MPDU into the assembly buffer: one eDMA transfer with 32-B accesses (both ends in
+ * host DDR over PCIe; la9310-wifi docs/AMPDU_TX.md 4) */
+static void vAtxCopy( const WmacTxmIo * io, uint32_t dst, uint32_t src, uint32_t bytes )
+{
+#ifdef WMAC_HOST_SHIM
+    memmove( ( uint8_t * ) io->win + dst, ( const uint8_t * ) io->win + src, bytes );
+#else
+    uint32_t i, base = ( uint32_t ) io->win;
+
+    if( xTxEdma )
+    {
+        edma_tcd_t * tcd = ( edma_tcd_t * ) ( ( edma_channel_info_t * ) xTxEdma )->tcd_addr;
+        uint32_t c0 = ulWmacCyc();
+
+        tcd->edma_tcd_saddr = base + src;
+        tcd->edma_tcd_attr_soff = ( 5u << 24 ) | ( 5u << 16 ) | 32u;
+        tcd->edma_tcd_nbytes = bytes;
+        tcd->edma_tcd_slast = 0;
+        tcd->edma_tcd_daddr = base + dst;
+        tcd->edma_tcd_citer_elink_doff = EDMA_TCD_CITER_ELINKYES_CITER | 32u;
+        tcd->edma_tcd_dlastsga = 0;
+        dmb();
+        tcd->edma_tcd_biter_elink_csr = EDMA_TCD_BITER_ELINKYES_BITER | EDMA_TCD_CSR_START;
+        while( !( tcd->edma_tcd_biter_elink_csr & EDMA_TCD_CSR_DONE ) && !IN_32( ( uint32_t * ) EDMA_ERR_REG ) &&
+               ( ulWmacCyc() - c0 ) < 3200000u )
+        {
+        }
+        if( ( tcd->edma_tcd_biter_elink_csr & EDMA_TCD_CSR_DONE ) && !IN_32( ( uint32_t * ) EDMA_ERR_REG ) )
+        {
+            ( void ) io->win[ ( dst + bytes - 4u ) / 4u ];      /* non-posted read behind the posted writes */
+            return;
+        }
+        OUT_32( EDMA_ERR_REG, 0xFFFFFFFFu );
+    }
+    for( i = 0; i < bytes / 4u; i++ )   /* (no channel / an error: CPU copy, 5 MB/s) */
+    {
+        io->win[ ( dst / 4u ) + i ] = io->win[ ( src / 4u ) + i ];
+    }
+#endif
+}
+
+/* (ATX) the VSPA's record k: from the M4 RX path's BA note (records in TCMU, wmac_rx.c) or from the host's record log */
+int iWmacRxBa( uint32_t k, uint32_t * w ) __attribute__( ( weak ) );
+static int iAtxRec( const WmacTxmIo * io, uint32_t k, uint32_t * w )
+{
+    uint32_t i, base, mask;
+    int r = iWmacRxBa ? iWmacRxBa( k, w ) : -2;
+
+    if( r != -2 )
+    {
+        return r;
+    }
+    if( ( int32_t ) ( io->win[ WMAC_SB_WIN_OFF / 4u + 2u ] - k ) <= 0 )
+    {
+        return 0;                       /* (rec_head: not mirrored yet) */
+    }
+    base = io->win[ 17 ];               /* config words rec_base, rec_mask (la9310-wifi host/kdrv/lak_core.h) */
+    mask = io->win[ 19 ];
+    for( i = 0; i < 16u; i++ )
+    {
+        w[ i ] = io->win[ ( base + 64u * ( k & mask ) ) / 4u + i ];
+    }
+    return 1;
+}
 static WmacTxmWake xWake;
-static volatile uint32_t ulTxRun, ulTxRst;
+static volatile uint32_t ulTxRun, ulTxRst, ulTxAgain;
+void vWmacRxPoke( void ) __attribute__( ( weak ) );
 static TaskHandle_t xTxTask;
 
 static void vKick( void )   /* HOST_VCPU_FLAGS1 bit 0: the next segment refreshes config + TXC (WSP_M4KICK) */
@@ -102,6 +187,18 @@ static void vPublish( void )
     TXM[ TM_STALE ] = T.stale;
     TXM[ TM_NEXT ] = ulWmacTxmNext( &T );
     TXM[ TM_RESTARTS ] = ulTxRst;
+    if( IO.atx )
+    {
+        TXM[ TM_AMPDUS ] = T.a.ampdus;
+        TXM[ TM_AMPDU_MPDUS ] = T.a.mpdus;
+        TXM[ TM_BA_OK ] = T.a.ba_ok;
+        TXM[ TM_BA_NONE ] = T.a.ba_none;
+        TXM[ TM_BARS ] = T.a.bars;
+        TXM[ TM_BAR_OK ] = T.a.bar_ok;
+        TXM[ TM_MPDU_RETRY ] = T.a.mpdu_retry;
+        TXM[ TM_MPDU_DROP ] = T.a.mpdu_drop;
+        TXM[ TM_ATXDBG ] = ( T.a.ba_bad & 0xFFFFu ) | T.a.waits << 16;
+    }
 }
 
 /* the host's configuration (TM_GEN moved): io, the stage block's M4 part */
@@ -114,6 +211,23 @@ static void vTakeConfig( void )
     IO.smask = TXM[ TM_SMASK ];
     IO.slot_ofdm = TXM[ TM_SLOT ] & 0xFFFFu;
     IO.slot_dsss = TXM[ TM_SLOT ] >> 16;
+    IO.atx = 0;
+    if( ( TXM[ TM_FLAGS ] & TMF_ATX ) && IO.win && TXM[ TM_ASMSZ ] >= 2048u && IO.rmask < WMAC_ATX_RING_MAX )
+    {   /* the ATX mode (la9310-wifi docs/AMPDU_TX.md): A-MPDUs, the PSDU stream, the Retry bit in place */
+        AIO.asm_off[ 0 ] = TXM[ TM_ASM0 ];
+        AIO.asm_off[ 1 ] = TXM[ TM_ASM1 ];
+        AIO.asm_size = TXM[ TM_ASMSZ ];
+        AIO.ba = TXM + TM_BA;
+        AIO.copy = vAtxCopy;
+        AIO.rec = iAtxRec;
+#ifndef WMAC_HOST_SHIM
+        if( !xTxEdma )
+        {
+            xTxEdma = pEdmaAllocChannel( NULL, NULL );
+        }
+#endif
+        IO.atx = &AIO;
+    }
     if( TXM[ TM_STG ] )
     {
         TXM[ TM_STAGED ] = ulWmacTxmStage( ( volatile uint32_t * ) TXM[ TM_STG ], TXM[ TM_SEED ],
@@ -141,9 +255,22 @@ static void vWmacTxStep( void )
         return;
     }
     TXM[ TM_STEPS ]++;
-    if( ulWmacTxmStep( &T, &IO, TXM[ TM_HEAD ] ) )
     {
-        vKick();
+        uint32_t r = ulWmacTxmStep( &T, &IO, TXM[ TM_HEAD ] ), n = 0, c0;
+
+        while( r == 2 && n++ < 8u )
+        {   /* (ATX) the answer's record is mirrored right behind the status block: a few us */
+            c0 = ulWmacCyc();
+            while( ( ulWmacCyc() - c0 ) < 320u )
+            {
+            }
+            r = ulWmacTxmStep( &T, &IO, TXM[ TM_HEAD ] );
+        }
+        if( r == 1 )
+        {
+            vKick();
+        }
+        ulTxAgain = r == 2;     /* (the RX task has not taken it: the task lets it run, then steps again) */
     }
     vPublish();
 }
@@ -447,6 +574,16 @@ static void vTxTask( void * pv )
         if( ulTxRun )
         {
             vWmacTxStep();
+            if( ulTxAgain )
+            {   /* (ATX) the BA's record is the RX task's next one: wake it, give it the CPU, step again */
+                ulTxAgain = 0;
+                if( vWmacRxPoke )
+                {
+                    vWmacRxPoke();
+                }
+                xTaskNotifyGive( xTxTask );
+                vTaskDelay( 0 );
+            }
         }
     }
 }
@@ -508,7 +645,7 @@ void vWmacTxInit( void )
         TXM[ i ] = 0;
     }
     vWmacTxmInit( &T, 0xACE1u );
-    TXM[ TM_CAPS ] = TMC_NEXT;
+    TXM[ TM_CAPS ] = TMC_NEXT | TMC_ATX;
     if( xTaskCreate( vTxTask, "wmtx", configMINIMAL_STACK_SIZE * 2, NULL, WMAC_TX_PRIORITY, &xTxTask ) != pdPASS )
     {
         xTxTask = 0;

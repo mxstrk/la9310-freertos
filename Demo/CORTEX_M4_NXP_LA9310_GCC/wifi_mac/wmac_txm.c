@@ -33,7 +33,8 @@ uint32_t ulWmacTxmBuild( WmacTxm * t, const WmacTxmIo * io )
     {
         blk[ i ] = 0;
     }
-    if( rq[ RQ_LEN ] > WMAC_TXM_PSDU_MAX || ( rq[ RQ_OFF0 ] & 31u ) || ( rq[ RQ_OFF1 ] & 31u ) ||
+    if( rq[ RQ_LEN ] > ( ( io->atx && ( rq[ RQ_FLAGS ] & RQF_AGGBIT ) ) ? WMAC_TXM_AMPDU_MAX : WMAC_TXM_PSDU_MAX ) ||
+        ( rq[ RQ_OFF0 ] & 31u ) || ( rq[ RQ_OFF1 ] & 31u ) ||
         rq[ RQ_OFF0 ] < WMAC_TXM_ROOM || ( rq[ RQ_OFF1 ] && rq[ RQ_OFF1 ] < WMAC_TXM_ROOM ) )
     {
         return 1;
@@ -73,6 +74,14 @@ uint32_t ulWmacTxmBuild( WmacTxm * t, const WmacTxmIo * io )
     c[ TXC_REM ] = ( t->lfsr & t->cw ) * slot;      /* B = LFSR & CW, REM = B x slot (the VSPA MAC's own rule) */
     c[ TXC_OFF0 ] = off - WMAC_TXM_ROOM;
     c[ TXC_N0 ] = nb | WJ_DESC;
+    if( io->atx )
+    {   /* the PSDU stream (make STA_ATX=1): the first job <= 1088 octets, the VSPA refills from octet 1024 on */
+        uint32_t ofdm = !( fl & TF_DSSS ) || ( rq[ RQ_FLAGS ] & TF_HT );
+
+        c[ TXC_N0 ] = ( ( ofdm && nb > WMAC_ATX_FIRST ) ? WMAC_ATX_FIRST : nb ) | WJ_DESC;
+        c[ TXC_LEFT ] = ( ofdm && nb > 1024u ) ? nb - 1024u : 0u;
+        c[ TXC_SRC ] = off - WMAC_TXM_ROOM + 1024u;
+    }
     for( i = 0; i < 3; i++ )
     {
         c[ TXC_GAIN + i ] = ( fl & TF_DSSS ) ? 0u : rq[ RQ_GAIN + i ];
@@ -127,6 +136,11 @@ static void vFinish( WmacTxm * t, const WmacTxmIo * io, uint32_t res, uint32_t l
 
 void vWmacTxmReset( WmacTxm * t, const WmacTxmIo * io )
 {
+    if( io->atx )
+    {
+        vWmacAtxReset( t, io );
+        return;
+    }
     io->win[ WMAC_TXC_WIN_OFF / 4u + TXC_SEQ ] = 0;
     vBarrier();
     t->sth = 0;                 /* the restarted image's st_head */
@@ -138,6 +152,10 @@ uint32_t ulWmacTxmStep( WmacTxm * t, const WmacTxmIo * io, uint32_t host_head )
     volatile const uint32_t * sb = io->win + WMAC_SB_WIN_OFF / 4u;
     uint32_t i;
 
+    if( io->atx )
+    {
+        return ulWmacAtxStep( t, io, host_head );
+    }
     if( t->busy && t->reissue )
     {   /* after a restart: the same attempt again under a new SEQ (the backoff is drawn again) */
         t->reissue = 0;
