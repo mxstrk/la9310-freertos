@@ -340,8 +340,23 @@ static void vApplyBa( WmacTxm * t, const WmacTxmIo * io, uint32_t tid, uint32_t 
         uint32_t i = a->cur[ j ], k = i & io->rmask;
         volatile uint32_t * q = pxRq( io, i );
         uint32_t d = ( ( q[ RQ_SNT ] & 0xFFFu ) - ssn ) & 0xFFFu, tr = a->tries[ k ] ? a->tries[ k ] - 1u : 0u;
-        uint32_t ok = have && d < 64u && ( ( d < 32u ? lo >> d : hi >> ( d - 32u ) ) & 1u ), m = ulEff( q, tr );
+        uint32_t ok = have && d < 64u && ( ( d < 32u ? lo >> d : hi >> ( d - 32u ) ) & 1u ), m = ulEff( q, tr ), cnt;
 
+        if( have && d >= 2048u && !io->atx->noatx3 )
+        {   /* (ATX3, la9310-wifi docs/W34_RC3.md) behind the BA's SSN (the recipient's WinStartR): it has passed this
+             * SN, which it does only after receiving it (we send inside our window and move it by a BAR only after
+             * giving up): delivered. Sending it again cannot deliver anything (the recipient drops it as old), and
+             * every such try counted as a loss at its MCS (W33: 6 % of the FRITZ!Box's BAs start behind an MPDU of
+             * the A-MPDU they answer, harness: 11 % of all MPDU transmissions) */
+            ok = 1;
+            a->behind++;
+        }
+
+        /* (ATX3) a try of a PPDU without BA (unc) counts with the BAR's BA (one transmission, acked or not); without
+         * that answer (no BA to the BAR, or the MPDU went out again first) it is not counted at all: our missed BA is
+         * not the MCS's loss (W33: BA direct 0.62 -> MCS 4's report ~0.66 against ~0.8 delivered) */
+        cnt = a->kind != AK_BAR ? 1u : ( a->unc[ k ] && have );
+        a->unc[ k ] = 0;
         if( ulSoloTry( q, tr ) )
         {
             if( a->kind != AK_BAR )
@@ -357,7 +372,7 @@ static void vApplyBa( WmacTxm * t, const WmacTxmIo * io, uint32_t tid, uint32_t 
         }
         else
         {
-            if( a->kind != AK_BAR && a->acc_len[ m ] < 0xFFFFu )
+            if( cnt && a->acc_len[ m ] < 0xFFFFu )
             {
                 a->acc_len[ m ]++;
             }
@@ -365,6 +380,8 @@ static void vApplyBa( WmacTxm * t, const WmacTxmIo * io, uint32_t tid, uint32_t 
             {
                 a->acc_ack[ m ]++;
             }
+            a->tot_len[ m ] += cnt;         /* (ATX3: the running sums the host reports per poll, TXM 86..101) */
+            a->tot_ack[ m ] += ok;
         }
         if( ok )
         {
@@ -969,7 +986,7 @@ static uint32_t ulAnswer( WmacTxm * t, const WmacTxmIo * io, uint32_t res, uint3
     {
         int r = io->atx->rec ? io->atx->rec( io, rec, w ) : -1;
 
-        if( r == 0 )
+        if( r == 0 && ( !a->solo || io->atx->noatx3 ) )
         {
             return 0;
         }
@@ -989,6 +1006,18 @@ static uint32_t ulAnswer( WmacTxm * t, const WmacTxmIo * io, uint32_t res, uint3
             ssn = pxRq( io, a->cur[ 0 ] )[ RQ_SNT ] & 0xFFFu;
             lo = 1;
             a->ba_ok++;
+        }
+        else if( a->solo && !io->atx->noatx3 )
+        {   /* (ATX3, la9310-wifi docs/W34_RC3.md) a probe's solo MPDU answered: the VSPA's ACK-wait took an ACK (or a
+             * Block Ack) to us, but the M4 RX task notes only Block Acks (wmac_rx.c iWmacRxBa: -1 for an ACK's record,
+             * 0 until it is forwarded), so no record says more: it is the ACK, at once (no wait for the record).
+             * Before (W33 on silicon): every acked probe counted as unanswered (ba_bad), minstrel_ht saw 0 % at each
+             * probe rate and kept max_tp at MCS 0 */
+            have = 1;
+            ssn = pxRq( io, a->cur[ 0 ] )[ RQ_SNT ] & 0xFFFu;
+            lo = 1;
+            a->ba_ok++;
+            a->solo_acks++;
         }
         else
         {
@@ -1038,14 +1067,20 @@ static uint32_t ulAnswer( WmacTxm * t, const WmacTxmIo * io, uint32_t res, uint3
         {
             uint32_t i = a->cur[ j ];
             volatile uint32_t * q = pxRq( io, i );
-            uint32_t m;
 
             k = i & io->rmask;
             a->st[ k ] = AS_PEND;
-            m = ulEff( q, a->tries[ k ] - 1u );
-            if( !ulSoloTry( q, a->tries[ k ] - 1u ) && a->acc_len[ m ] < 0xFFFFu )
+            if( !ulSoloTry( q, a->tries[ k ] - 1u ) )
             {
-                a->acc_len[ m ]++;          /* (sent; a BAR's BA may still ack it) */
+                if( !io->atx->noatx3 )
+                {
+                    a->unc[ k ] = 1;        /* (ATX3: sent; the BAR's BA counts it, vApplyBa) */
+                }
+                else if( a->acc_len[ ulEff( q, a->tries[ k ] - 1u ) ] < 0xFFFFu )
+                {
+                    a->acc_len[ ulEff( q, a->tries[ k ] - 1u ) ]++;     /* (ATX2: counted as sent at once) */
+                    a->tot_len[ ulEff( q, a->tries[ k ] - 1u ) ]++;
+                }
             }
         }
         return 1;
@@ -1129,6 +1164,7 @@ uint32_t ulWmacAtxStep( WmacTxm * t, const WmacTxmIo * io, uint32_t host_head )
         {
             a->st[ k ] = AS_NEW;
         }
+        a->unc[ k ] = 0;
         a->scan++;
     }
     /* the answer of the PPDU in flight */

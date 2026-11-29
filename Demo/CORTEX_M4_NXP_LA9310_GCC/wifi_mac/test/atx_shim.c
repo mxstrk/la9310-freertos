@@ -29,6 +29,10 @@ static int iRec( const WmacTxmIo * io, uint32_t k, uint32_t * w )
     {
         return 0;
     }
+    if( rec_ok[ k & 63u ] == 2u )   /* (ATX3) gone: the M4 RX task's BA note for a record that is no Block Ack (-1) */
+    {
+        return -1;
+    }
     memcpy( w, &rec[ 16u * ( k & 63u ) ], 64 );
     return 1;
 }
@@ -70,7 +74,7 @@ uint32_t h_tail( void ) { return T.tail; }
 uint32_t h_stat_head( void ) { return T.stat_head; }
 uint32_t h_busy( void ) { return T.busy; }
 /* (ATX2) the prebuild (at most max MPDUs); h_x: 0..7 pb_ppdus, pb_mpdus, pb_front, pb_rebuild, cpy_pre, cpy_gap, solos,
- * fallbacks; 8 pb_n; 16 + m acc_len[m]; 24 + m acc_ack[m] */
+ * fallbacks; 8 pb_n; 9 solo_acks, 10 behind (ATX3); 16 + m acc_len[m]; 24 + m acc_ack[m] */
 uint32_t h_pre( uint32_t max ) { return ulWmacAtxPre( &T, &IO, max ); }
 uint32_t h_x( uint32_t i )
 {
@@ -83,6 +87,10 @@ uint32_t h_x( uint32_t i )
     if( i == 8u )
     {
         return T.a.pb_n;
+    }
+    if( i == 9u || i == 10u )       /* (ATX3) solo_acks, behind */
+    {
+        return i == 9u ? T.a.solo_acks : T.a.behind;
     }
     if( i >= 16u && i < 24u )
     {

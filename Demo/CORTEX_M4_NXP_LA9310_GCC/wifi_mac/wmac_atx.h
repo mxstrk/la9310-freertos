@@ -63,7 +63,8 @@ typedef struct WmacAtxIo
     uint32_t asm_off[ 2 ];          /* window byte offsets of the two assembly buffers (64-octet aligned) */
     uint32_t asm_size;              /* their octets */
     volatile const uint32_t * ba;   /* the host's session words (WMAC_ATX_TIDS x 2) */
-    uint32_t rsvd0, rsvd1;          /* (the station's address is read from the window's config words 4, 5) */
+    uint32_t noatx3;                /* (ATX3, la9310-wifi docs/W34_RC3.md) host TMF_NOATX3: the ATX2 answers (A/B) */
+    uint32_t rsvd1;                 /* (the station's address is read from the window's config words 4, 5) */
     /* window -> window copy: both offsets 32-octet aligned, bytes a multiple of 32; returns when it has landed */
     void ( * copy )( const WmacTxmIo * io, uint32_t dst_off, uint32_t src_off, uint32_t bytes );
     /* the VSPA's record k (16 words): 1 = w filled, 0 = not yet there, -1 = gone */
@@ -83,6 +84,8 @@ typedef struct
 {
     uint8_t st[ WMAC_ATX_RING_MAX ], tries[ WMAC_ATX_RING_MAX ], res[ WMAC_ATX_RING_MAX ];
     uint8_t plen[ WMAC_ATX_RING_MAX ], pack[ WMAC_ATX_RING_MAX ], car[ WMAC_ATX_RING_MAX ], patched[ WMAC_ATX_RING_MAX ];
+    uint8_t unc[ WMAC_ATX_RING_MAX ];   /* (ATX3) its last try went in a PPDU without a BA: counted for minstrel_ht only
+                                         * when a BAR's BA tells (la9310-wifi docs/W34_RC3.md) */
     WmacAtxSes ses[ WMAC_ATX_TIDS ];
     uint32_t scan;                  /* requests read (free running) */
     uint32_t kind, tid, n, cur[ WMAC_ATX_SUB_MAX ], abuf, mcs, wait, ans_res, ans_rec, level, nw, bagen;
@@ -94,6 +97,9 @@ typedef struct
     /* (ATX2 counters) PPDUs with a prebuilt part, MPDUs out of it, MPDUs put in front of it, parts rebuilt, octets
      * copied while a PPDU was on air / between an answer and the kick, probe PPDUs, MPDU tries at MCS1 */
     uint32_t pb_ppdus, pb_mpdus, pb_front, pb_rebuild, cpy_pre, cpy_gap, solos, fallbacks;
+    uint32_t solo_acks, behind;         /* (ATX3) probe solos answered (the VSPA's ACK, no BA record); MPDUs behind a
+                                         * BA's SSN taken as delivered */
+    uint32_t tot_len[ 8 ], tot_ack[ 8 ]; /* (ATX3) running per-MCS sums of acc_len / acc_ack (TXM 86..101) */
 } WmacAtx;
 
 /* the FCS change of setting the Retry bit (FC octet 1 bit 3) of an MPDU of len octets incl. its FCS */

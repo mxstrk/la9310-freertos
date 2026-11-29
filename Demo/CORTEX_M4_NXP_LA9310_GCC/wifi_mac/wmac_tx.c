@@ -77,6 +77,11 @@ enum {
      * between an answer and the kick, probe PPDUs, MPDU tries at the second rate */
     TM_PB_PPDUS = 64, TM_PB_MPDUS, TM_PB_FRONT, TM_PB_REBUILD, TM_CPY_PRE, TM_CPY_GAP, TM_SOLOS, TM_FALLBACKS,
     TM_GAIN_TAB = 72,   /* host (ATX2): OFDM gain words per HT modulation, BPSK / QPSK / 16-QAM / 64-QAM x 3 (72..83) */
+    TM_SOLO_ACKS = 84,  /* M4 (ATX3, la9310-wifi docs/W34_RC3.md): probe solos answered by the AP's ACK */
+    TM_BEHIND,          /* M4 (ATX3): MPDUs behind a BA's SSN, taken as delivered */
+    TM_TOT_LEN = 86,    /* M4 (ATX3): per MCS 0..7 the running MPDU transmissions in A-MPDUs (86..93) and the acked
+                         * ones (94..101) that minstrel_ht's report counts; the host reports their growth each poll */
+    TM_TOT_ACK = 94,
     TM_WORDS = 128
 };
 #define TMF_NOKICK          1u      /* host emulation of the VSPA side (WM_TXSTEP tests): no kick */
@@ -87,7 +92,9 @@ enum {
 #define TMF_ATX             8u      /* the station image streams own PSDUs and takes a BA (make STA_ATX=1): the ATX mode */
 #define TMC_ATX             2u      /* this M4 has the ATX mode (A-MPDU TX) */
 #define TMF_NOPB            16u     /* (ATX2) host: no prebuild (A/B) */
+#define TMF_NOATX3          32u     /* (ATX3) host: the ATX2 answer rules (A/B, la9310-wifi docs/W34_RC3.md) */
 #define TMC_ATX2            4u      /* (ATX2) the prebuild, the two-rate chain (RQ_RATE) and TF_SOLO probes */
+#define TMC_ATX3            8u      /* (ATX3) solo ACKs, MPDUs behind a BA SSN delivered, BA-less tries counted by the BAR */
 
 static WmacTxm T;
 static WmacTxmIo IO;
@@ -213,6 +220,17 @@ static void vPublish( void )
         TXM[ TM_CPY_GAP ] = T.a.cpy_gap;
         TXM[ TM_SOLOS ] = T.a.solos;
         TXM[ TM_FALLBACKS ] = T.a.fallbacks;
+        TXM[ TM_SOLO_ACKS ] = T.a.solo_acks;
+        TXM[ TM_BEHIND ] = T.a.behind;
+        {
+            uint32_t m;
+
+            for( m = 0; m < 8u; m++ )
+            {
+                TXM[ TM_TOT_LEN + m ] = T.a.tot_len[ m ];
+                TXM[ TM_TOT_ACK + m ] = T.a.tot_ack[ m ];
+            }
+        }
     }
 }
 
@@ -235,6 +253,7 @@ static void vTakeConfig( void )
         AIO.ba = TXM + TM_BA;
         AIO.copy = vAtxCopy;
         AIO.rec = iAtxRec;
+        AIO.noatx3 = ( TXM[ TM_FLAGS ] & TMF_NOATX3 ) != 0;
         AIO.gain = TXM + TM_GAIN_TAB;
 #ifndef WMAC_HOST_SHIM
         if( !xTxEdma )
@@ -669,7 +688,7 @@ void vWmacTxInit( void )
         TXM[ i ] = 0;
     }
     vWmacTxmInit( &T, 0xACE1u );
-    TXM[ TM_CAPS ] = TMC_NEXT | TMC_ATX | TMC_ATX2;
+    TXM[ TM_CAPS ] = TMC_NEXT | TMC_ATX | TMC_ATX2 | TMC_ATX3;
     if( xTaskCreate( vTxTask, "wmtx", configMINIMAL_STACK_SIZE * 2, NULL, WMAC_TX_PRIORITY, &xTxTask ) != pdPASS )
     {
         xTxTask = 0;
